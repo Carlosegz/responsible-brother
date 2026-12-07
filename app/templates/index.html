@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Auditoría de bloqueo MAC</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand">
+        <div class="brand__mark" aria-hidden="true">◉</div>
+        <div>
+          <h1>Control de pantallas</h1>
+          <p>Auditoría y bloqueo automático del proyector</p>
+        </div>
+      </div>
+      <div class="topbar__actions">
+        <span class="live-dot" id="liveDot" title="Actualización automática"></span>
+        <span class="updated" id="updatedAt">Cargando…</span>
+        <button class="button button--ghost" id="refreshBtn" type="button">Refrescar</button>
+        {% if pin_enabled %}
+        <a class="button button--ghost" href="{{ url_for('logout') }}">Salir</a>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="alert alert--error" id="errorBanner" hidden></div>
+    <div class="alert alert--warning" id="dryRunBanner" hidden>
+      La automatización está en modo <strong>dry-run</strong>: detecta pero no bloquea.
+    </div>
+
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Panel local</p>
+        <h2>Estado del control automático</h2>
+        <p class="hero__text">
+          Si el proyector y la tablet están conectados al mismo tiempo, el proyector
+          se bloquea durante {{ block_duration_hours|int }} horas. Puedes levantar el bloqueo por hoy desde aquí.
+        </p>
+      </div>
+      <div class="hero__stats">
+        <div class="hero__stat">
+          <span id="statBlocks">0</span>
+          <small>bloqueos históricos</small>
+        </div>
+        <div class="hero__stat">
+          <span id="statEvents">0</span>
+          <small>eventos auditados</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="grid grid--status" aria-label="Resumen">
+      <article class="card card--status">
+        <div class="card__head">
+          <h3>Estado actual</h3>
+          <span class="badge badge--neutral" id="bothBadge">Sin datos</span>
+        </div>
+        <p class="card__value" id="bothStatus">Esperando primera verificación</p>
+        <p class="muted" id="lastCheckMessage">El scheduler revisará cada {{ check_interval_minutes }} minutos.</p>
+        <p class="tiny" id="lastCheckAt">Última verificación: —</p>
+      </article>
+
+      <article class="card card--status">
+        <div class="card__head">
+          <h3>Bloqueo activo</h3>
+          <span class="badge badge--neutral" id="blockBadge">No</span>
+        </div>
+        <p class="card__value" id="activeBlock">Sin bloqueo</p>
+        <p class="muted" id="blockDetail">No hay ningún bloqueo de MAC activo.</p>
+        <p class="tiny" id="blockRemaining"></p>
+      </article>
+
+      <article class="card card--status">
+        <div class="card__head">
+          <h3>Levantado por hoy</h3>
+          <span class="badge badge--neutral" id="suppressionBadge">No</span>
+        </div>
+        <p class="card__value" id="suppressionStatus">Sin excepción</p>
+        <p class="muted" id="suppressionDetail">La automatización sigue activa con normalidad.</p>
+        <p class="tiny" id="suppressionActor"></p>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card__head card__head--wrap">
+        <div>
+          <h3>Dispositivos monitoreados</h3>
+          <p class="muted">Detección en 2.4 GHz y 5 GHz mediante el portal del router.</p>
+        </div>
+        <span class="badge badge--neutral" id="targetBadge">Objetivo: —</span>
+      </div>
+      <div class="device-grid" id="deviceGrid"></div>
+    </section>
+
+    <section class="action-card">
+      <div>
+        <p class="eyebrow">Acción manual</p>
+        <h3>Levantar el bloqueo por el resto del día</h3>
+        <p class="muted">
+          Se quita la MAC del proyector de la lista Deny y se restaura el modo de
+          MAC Authentication. No se volverá a bloquear hasta la medianoche. Queda
+          registrado tu nombre, IP y MAC si es posible resolverla.
+        </p>
+      </div>
+      <div class="action-card__form">
+        <label class="field">
+          <span>¿Quién levanta el bloqueo?</span>
+          <input id="actorInput" type="text" maxlength="80" placeholder="Ej: Juan Pérez" autocomplete="name">
+        </label>
+        <button class="button button--danger" id="openUnblockBtn" type="button">
+          Levantar bloqueo por hoy
+        </button>
+      </div>
+    </section>
+
+    <section class="grid grid--charts" aria-label="Gráficos">
+      <article class="card">
+        <div class="card__head">
+          <h3>Eventos por día</h3>
+          <span class="tiny">Últimos 14 días</span>
+        </div>
+        <div class="chart-wrap"><canvas id="dailyChart"></canvas></div>
+      </article>
+      <article class="card">
+        <div class="card__head">
+          <h3>Motivos de desbloqueo</h3>
+          <span class="tiny">Últimos 30 días</span>
+        </div>
+        <div class="chart-wrap"><canvas id="reasonChart"></canvas></div>
+      </article>
+      <article class="card">
+        <div class="card__head">
+          <h3>Desbloqueos por persona</h3>
+          <span class="tiny">Últimos 30 días</span>
+        </div>
+        <div class="chart-wrap"><canvas id="actorChart"></canvas></div>
+      </article>
+    </section>
+
+    <section class="grid grid--tables">
+      <article class="card card--table">
+        <div class="card__head">
+          <h3>Bloqueos recientes</h3>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Inicio</th>
+                <th>Fin previsto</th>
+                <th>Duración</th>
+                <th>Estado</th>
+                <th>Origen</th>
+                <th>MAC</th>
+              </tr>
+            </thead>
+            <tbody id="blocksBody">
+              <tr><td colspan="6" class="empty">Sin bloqueos registrados.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card card--table">
+        <div class="card__head">
+          <h3>Auditoría de eventos</h3>
+          <span class="tiny">Más recientes primero</span>
+        </div>
+        <div class="table-scroll table-scroll--tall">
+          <table>
+            <thead>
+              <tr>
+                <th>Fecha</th>
+                <th>Tipo</th>
+                <th>Dispositivo / MAC</th>
+                <th>Origen</th>
+                <th>Actor</th>
+                <th>IP / MAC del actor</th>
+                <th>Mensaje</th>
+              </tr>
+            </thead>
+            <tbody id="eventsBody">
+              <tr><td colspan="7" class="empty">Sin eventos registrados.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <footer class="footer">
+      <span>Zona horaria: <strong>{{ timezone }}</strong></span>
+      <span>Los datos se guardan localmente en SQLite.</span>
+    </footer>
+  </main>
+
+  <dialog id="unblockDialog" class="dialog">
+    <form method="dialog" id="unblockForm">
+      <div class="dialog__head">
+        <div>
+          <p class="eyebrow">Confirmación auditada</p>
+          <h3>Levantar bloqueo por hoy</h3>
+        </div>
+        <button type="button" class="icon-button" id="closeDialogBtn" aria-label="Cerrar">×</button>
+      </div>
+      <p class="muted">
+        Esto elimina la entrada del proyector en <strong>MAC Authentication</strong> y evita nuevos
+        bloqueos automáticos hasta mañana. La regla de horario parental que ya tienes
+        configurada no se modifica.
+      </p>
+      <label class="field">
+        <span>Tu nombre <em>(obligatorio)</em></span>
+        <input id="dialogActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez" autocomplete="name">
+      </label>
+      <label class="field">
+        <span>Motivo <em>(opcional)</em></span>
+        <textarea id="dialogReason" rows="3" maxlength="300" placeholder="Ej: El proyector se usará para una tarea escolar."></textarea>
+      </label>
+      <p class="tiny" id="dialogAuditHint">Se guardará tu IP y, si se puede, tu MAC.</p>
+      <div class="dialog__actions">
+        <button type="button" class="button button--ghost" id="cancelDialogBtn">Cancelar</button>
+        <button type="submit" class="button button--danger" id="confirmUnblockBtn">Confirmar desbloqueo</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+</body>
+</html>

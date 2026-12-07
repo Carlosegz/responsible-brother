@@ -1,0 +1,260 @@
+"""Pruebas unitarias de la lógica de automatización con un router falso."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from app.actors import ActorContext
+from app.config import load_app_config
+from app.db import Database
+from app.router import ClientInfo, RouterError
+from app.service import AutomationService
+from app.utils import normalize_mac
+
+
+PROJECTOR = "34:5E:08:51:DA:82"
+TABLET = "9C:58:84:AB:A9:84"
+
+
+class FakeRouter:
+    def __init__(self):
+        self.clients: list[ClientInfo] = []
+        self.mac_auth_mode = 0
+        self.mac_auth_entries: set[str] = set()
+        self.fail_get = False
+        self.fail_add = False
+        self.fail_remove = False
+
+    def get_clients(self) -> list[ClientInfo]:
+        if self.fail_get:
+            raise RouterError("router caído")
+        return list(self.clients)
+
+    def prepare_mac_auth_block(self, mac: str, ssid_index: int = 0) -> dict:
+        if self.fail_add:
+            raise RouterError("no se pudo agregar")
+        normalized = normalize_mac(mac)
+        previous_mode = self.mac_auth_mode
+        if previous_mode == 2:
+            raise RouterError("modo Allow")
+        changed_mode = False
+        if previous_mode == 0:
+            self.mac_auth_mode = 1
+            changed_mode = True
+        added = normalized not in self.mac_auth_entries
+        self.mac_auth_entries.add(normalized)
+        return {
+            "mechanism": "mac_auth",
+            "mac": normalized,
+            "ssid_index": ssid_index,
+            "previous_mode": previous_mode,
+            "changed_mode": changed_mode,
+            "added": added,
+        }
+
+    def release_mac_auth_block(self, mac: str, state: dict | None = None) -> bool:
+        if self.fail_remove:
+            raise RouterError("no se pudo eliminar")
+        normalized = normalize_mac(mac)
+        state = state or {}
+        removed = normalized in self.mac_auth_entries
+        self.mac_auth_entries.discard(normalized)
+        if state.get("changed_mode", int(state.get("previous_mode", 0)) == 0):
+            self.mac_auth_mode = int(state.get("previous_mode", 0))
+        return removed
+
+    def get_mac_auth_snapshot(self, ssid_index: int = 0) -> dict:
+        return {
+            "ssid_index": ssid_index,
+            "mode": self.mac_auth_mode,
+            "deny_entries": sorted(self.mac_auth_entries),
+            "allow_entries": [],
+        }
+
+
+def both_devices():
+    return [
+        ClientInfo(PROJECTOR, "192.168.1.27", "5G", True),
+        ClientInfo(TABLET, "192.168.1.24", "5G", True),
+    ]
+
+
+class AutomationServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tempdir.name) / "test.db"
+        self.config = replace(
+            load_app_config(),
+            db_path=self.db_path,
+            automation_dry_run=False,
+            automation_enabled=True,
+        )
+        self.db = Database(self.db_path)
+        self.db.init_schema()
+        self.router = FakeRouter()
+        self.router.clients = both_devices()
+        self.service = AutomationService(self.config, self.db, self.router)
+        self.t0 = datetime(2026, 12, 6, 20, 0, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        self.db.close()
+        self.tempdir.cleanup()
+
+    def test_blocks_when_both_connected(self):
+        result = self.service.check_cycle(now=self.t0)
+        self.assertEqual(result["action"], "blocked")
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        active = self.db.get_active_block()
+        self.assertIsNotNone(active)
+        self.assertEqual(active["mac"], PROJECTOR)
+        planned = datetime.fromisoformat(active["planned_end_at"])
+        self.assertEqual(planned, self.t0 + timedelta(hours=2))
+        events = self.db.recent_events()
+        self.assertEqual(events[0]["event_type"], "block")
+        self.assertEqual(events[0]["trigger"], "auto")
+
+    def test_no_duplicate_block_while_active(self):
+        self.service.check_cycle(now=self.t0)
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=30))
+        self.assertEqual(result["action"], "active_block")
+        self.assertEqual(len(self.router.mac_auth_entries), 1)
+        blocks = self.db.recent_blocks()
+        self.assertEqual(len(blocks), 1)
+
+    def test_expires_after_two_hours_and_does_not_reblock_same_cycle(self):
+        self.service.check_cycle(now=self.t0)
+        expired = self.service.process_expirations(now=self.t0 + timedelta(hours=2))
+        self.assertTrue(expired)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIsNone(self.db.get_active_block())
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(hours=2))
+        self.assertEqual(result["action"], "just_unblocked")
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(hours=2, minutes=30))
+        self.assertEqual(result["action"], "blocked")
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_does_not_block_with_only_one_device(self):
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+        result = self.service.check_cycle(now=self.t0)
+        self.assertEqual(result["action"], "not_both_connected")
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIsNone(self.db.get_active_block())
+
+    def test_manual_unblock_suppresses_for_rest_of_local_day(self):
+        self.service.check_cycle(now=self.t0)
+        actor = ActorContext(
+            name="Ana",
+            ip="192.168.1.50",
+            mac="AA:BB:CC:DD:EE:FF",
+            source="script",
+        )
+        result = self.service.unblock_for_day(
+            actor, reason="Prueba", now=self.t0 + timedelta(minutes=30)
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIsNone(self.db.get_active_block())
+        suppression = self.db.get_active_suppression(self.t0 + timedelta(minutes=31))
+        self.assertIsNotNone(suppression)
+        self.assertEqual(suppression["actor_name"], "Ana")
+
+        blocked = self.service.check_cycle(now=self.t0 + timedelta(hours=1))
+        self.assertEqual(blocked["action"], "suppressed")
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+
+        # Al día siguiente, la supresión ya expiró y ambos siguen conectados.
+        next_day = self.t0 + timedelta(days=1)
+        blocked = self.service.check_cycle(now=next_day)
+        self.assertEqual(blocked["action"], "blocked")
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_manual_skip_without_active_block_creates_event_and_suppression(self):
+        actor = ActorContext(name="Luis", ip="192.168.1.60", source="script")
+        result = self.service.unblock_for_day(actor, now=self.t0)
+        self.assertEqual(result["event_type"], "manual_skip")
+        self.assertIsNone(self.db.get_active_block())
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIsNotNone(self.db.get_active_suppression(self.t0))
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "manual_skip")
+        self.assertEqual(event["actor_name"], "Luis")
+        self.assertEqual(event["source"], "script")
+
+    def test_router_failure_does_not_create_block(self):
+        self.router.fail_add = True
+        result = self.service.check_cycle(now=self.t0)
+        self.assertEqual(result["action"], "error")
+        self.assertIsNone(self.db.get_active_block())
+
+    def test_router_failure_on_connectivity_returns_error(self):
+        self.router.fail_get = True
+        result = self.service.check_cycle(now=self.t0)
+        self.assertEqual(result["action"], "error")
+        self.assertIsNone(self.db.get_active_block())
+
+    def test_allow_mode_is_rejected(self):
+        self.router.mac_auth_mode = 2
+        result = self.service.check_cycle(now=self.t0)
+        self.assertEqual(result["action"], "error")
+        self.assertEqual(self.router.mac_auth_mode, 2)
+        self.assertIsNone(self.db.get_active_block())
+
+    def test_dry_run_does_not_touch_router_or_audit(self):
+        result = self.service.check_cycle(now=self.t0, dry_run=True)
+        self.assertEqual(result["action"], "dry_run_block")
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIsNone(self.db.get_active_block())
+        self.assertEqual(self.db.recent_events(), [])
+
+    def test_status_reports_active_block_and_devices(self):
+        self.service.check_cycle(now=self.t0)
+        status = self.service.get_status(now=self.t0 + timedelta(minutes=10))
+        self.assertIsNotNone(status["active_block"])
+        self.assertTrue(status["devices"]["projector"]["connected"])
+        self.assertTrue(status["devices"]["tablet"]["connected"])
+        self.assertEqual(status["active_block"]["remaining_seconds"], 6600)
+
+    def test_manual_block_creates_manual_audit_event(self):
+        actor = ActorContext(name="Carlos", ip="192.168.1.70", source="script")
+        result = self.service.manual_block(actor, reason="Necesario", now=self.t0)
+        self.assertTrue(result["ok"])
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "block")
+        self.assertEqual(event["trigger"], "manual")
+        self.assertEqual(event["actor_name"], "Carlos")
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_active_block_is_reapplied_if_router_lost_it(self):
+        self.service.check_cycle(now=self.t0)
+        # Simula un reinicio del router que borra la configuración de MAC Auth.
+        self.router.mac_auth_mode = 0
+        self.router.mac_auth_entries.clear()
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=30))
+        self.assertEqual(result["action"], "active_block")
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_release_failure_keeps_block_active(self):
+        self.service.check_cycle(now=self.t0)
+        self.router.fail_remove = True
+        with self.assertRaises(RouterError):
+            self.service.process_expirations(now=self.t0 + timedelta(hours=2))
+        self.assertIsNotNone(self.db.get_active_block())
+
+
+if __name__ == "__main__":
+    unittest.main()

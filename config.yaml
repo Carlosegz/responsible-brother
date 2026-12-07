@@ -1,0 +1,45 @@
+# Configuración general del proyecto.
+# Las credenciales y secretos viven en .env (no en este archivo).
+
+router:
+  base_url: "https://192.168.1.1:8000"
+  verify_tls: false
+  timeout_seconds: 25
+
+# La configuración de MAC Authentication del router es global para 2.4 y 5 GHz.
+# ssid_index=0 corresponde a la red principal (ZAGU / ZAGU-5GHz).
+mac_auth:
+  ssid_index: 0
+
+devices:
+  projector:
+    name: "Proyector"
+    mac: "34:5E:08:51:DA:82"
+  tablet:
+    name: "Tablet"
+    # MAC inferida de la lista original de dos dispositivos.
+    # Si la tablet real tiene otra MAC, cámbiala aquí.
+    mac: "9C:58:84:AB:A9:84"
+
+automation:
+  enabled: true
+  # Si es true, solo calcula lo que haría; no modifica el router ni la BD.
+  dry_run: false
+  # Dispositivo que se bloquea cuando ambos están conectados.
+  target_device: "projector"
+  # Dispositivos que deben estar conectados para disparar el bloqueo.
+  monitored_devices: ["projector", "tablet"]
+  check_interval_minutes: 30
+  block_duration_hours: 2
+  timezone: "America/Bogota"
+
+web:
+  host: "0.0.0.0"
+  port: 8080
+
+database:
+  path: "data/audit.db"
+
+logging:
+  path: "logs/app.log"
+  level: "INFO"

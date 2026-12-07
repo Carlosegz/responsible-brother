@@ -1,0 +1,2 @@
+# Mantiene la carpeta logs/ en el repositorio.
+# Los archivos .log se generan aquí y están ignorados por git.

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Acceso · Auditoría de bloqueo MAC</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <div class="brand brand--login">
+      <div class="brand__mark" aria-hidden="true">◉</div>
+      <div>
+        <h1>Control de pantallas</h1>
+        <p>Dashboard de auditoría</p>
+      </div>
+    </div>
+    <h2>Ingresa tu PIN</h2>
+    <p class="muted">
+      El PIN protege el botón que levanta el bloqueo para que solo personas autorizadas
+      puedan hacerlo.
+    </p>
+    {% if error %}
+    <div class="alert alert--error">{{ error }}</div>
+    {% endif %}
+    <form method="post">
+      <label class="field">
+        <span>PIN de acceso</span>
+        <input type="password" name="pin" inputmode="numeric" autocomplete="current-password" autofocus required>
+      </label>
+      <button class="button button--primary button--full" type="submit">Entrar</button>
+    </form>
+    <p class="tiny">El PIN se configura con <code>DASHBOARD_PIN</code> en el archivo <code>.env</code>.</p>
+  </main>
+</body>
+</html>

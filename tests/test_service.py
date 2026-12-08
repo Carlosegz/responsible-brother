@@ -16,8 +16,9 @@ from app.service import AutomationService
 from app.utils import normalize_mac
 
 
-PROJECTOR = "34:5E:08:51:DA:82"
-TABLET = "9C:58:84:AB:A9:84"
+_CONFIG = load_app_config()
+PROJECTOR = _CONFIG.devices["projector"].mac_normalized
+TABLET = _CONFIG.devices["tablet"].mac_normalized
 
 
 class FakeRouter:

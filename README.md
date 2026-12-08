@@ -177,12 +177,28 @@ Tablas principales:
 - El PIN protege el botón de desbloqueo, pero no reemplaza un sistema de
   autenticación fuerte.
 - El PC que ejecuta `run.py` debe estar encendido para la automatización.
-- La MAC de la tablet se infirió de la lista original de dos dispositivos.
-  Si no es correcta, cámbiala en `config.yaml`.
+- La MAC de la tablet está configurada en `config.yaml`. Si cambias de equipo,
+  actualízala ahí.
 - `mac_auth.ssid_index: 0` corresponde a la red principal `ZAGU` / `ZAGU-5GHz`.
   Si los dispositivos están en otra SSID, cambia el índice (0, 1 o 2).
 - Las advertencias `InsecureRequestWarning` son esperadas por el certificado
   autofirmado del router y no afectan el funcionamiento.
+- El portal del router admite **una sola sesión activa**. Si abres el portal en
+  el navegador o ejecutas un script mientras el dashboard está en uso, la sesión
+  anterior se reemplaza. El cliente lo detecta y se reautentica automáticamente.
+- El router cierra la conexión TLS de forma abrupta. El cliente conserva la
+  respuesta completa aunque `requests`/`urllib3` reporten un error al final.
+
+### Si aparece “No se pudo leer el modo de MAC Authentication”
+
+Ese error se producía cuando el router devolvía una página de sesión reemplazada
+o una página truncada. Ya está corregido con reautenticación y reintentos. Si
+aun así aparece:
+
+1. Cierra el portal del router en el navegador y cualquier otro script que esté
+   usando la misma sesión.
+2. Pulsa **Verificar de nuevo** o recarga el dashboard.
+3. Revisa que `ROUTER_PASSWORD` en `.env` siga siendo correcta.
 
 ## 9. Pruebas
 
@@ -192,13 +208,19 @@ python -m unittest discover -s tests -v
 
 Cubren: bloqueo por ambos conectados, no duplicación, expiración a las 2 horas,
 cooldown, bloqueo manual por minutos y por el resto del día, desbloqueo temporal,
-supresión por minutos, modo Allow rechazado, fallos del router y dry-run.
-Actualmente son **20/20 pruebas OK**.
+supresión por minutos, modo Allow rechazado, fallos del router y dry-run. También
+cubren la lectura tolerante al cierre TLS, la detección de sesión reemplazada, el
+parseo del modo y la reautenticación automática. Actualmente son **29/29 pruebas
+OK**.
 
 Pruebas reales realizadas:
 
 - Bloqueo del teléfono de prueba con MAC Authentication (Deny + MAC): ping
   inalcanzable mientras duró la regla.
 - Desbloqueo del teléfono: MAC eliminada y modo restaurado a Deshabilitado.
+- Bloqueo manual real del proyector por 10 minutos desde el script y desde la
+  API web: Deny activo con la MAC correcta.
+- Desbloqueo real desde la API tras reemplazar la sesión del router: el cliente
+  reautenticó solo y restauró el modo 0 con la lista Deny vacía.
 - Reglas parentales originales: 4/4 intactas.
-- Diagnóstico final: `mode=0`, lista Deny vacía.
+- Diagnóstico final: `mode=0`, lista Deny vacía, sin bloqueo ni supresión activos.

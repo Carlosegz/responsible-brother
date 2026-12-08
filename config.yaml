@@ -19,7 +19,7 @@ devices:
     name: "Tablet"
     # MAC inferida de la lista original de dos dispositivos.
     # Si la tablet real tiene otra MAC, cámbiala aquí.
-    mac: "9C:58:84:AB:A9:84"
+    mac: "D6:17:FF:D1:DB:C4"
 
 automation:
   enabled: true

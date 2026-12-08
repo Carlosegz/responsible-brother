@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
@@ -87,6 +88,10 @@ class RouterClient:
         self.session.headers["Connection"] = "close"
         self._min_request_interval = 0.4
         self._last_request_at = 0.0
+        # El portal del router mantiene estado de sesión y no soporta bien las
+        # peticiones simultáneas. Un lock reentrante serializa el acceso desde
+        # el scheduler y los hilos del dashboard.
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Sesión
@@ -104,97 +109,184 @@ class RouterClient:
             time.sleep(self._min_request_interval - elapsed)
         self._last_request_at = time.monotonic()
 
+    def _read_response_text(
+        self, response: requests.Response
+    ) -> tuple[str, Exception | None]:
+        """Lee el cuerpo sin fallar por el cierre TLS abrupto del router.
+
+        El portal MitraStar cierra la conexión sin enviar ``close_notify``.
+        urllib3 puede lanzar un error al intentar leer el último bloque aunque
+        los datos ya hayan llegado completos. Acumulamos todo lo recibido y
+        solo propagamos el error si no llegó ningún byte.
+        """
+        data = bytearray()
+        read_error: Exception | None = None
+        try:
+            while True:
+                chunk = response.raw.read(8192)
+                if not chunk:
+                    break
+                data.extend(chunk)
+        except Exception as exc:
+            read_error = exc
+
+        if not data:
+            return "", read_error
+
+        # Reutiliza la decodificación normal de requests (encoding, etc.).
+        response._content = bytes(data)
+        response._content_consumed = True
+        if read_error is not None:
+            LOGGER.debug(
+                "Cierre abrupto de %s tras %s bytes; respuesta conservada.",
+                response.url,
+                len(data),
+            )
+        return response.text, read_error
+
     def login(self) -> None:
         LOGGER.info("Autenticando contra el router %s", self.base_url)
-        login_page = None
-        last_error: Exception | None = None
-        for attempt in range(3):
-            self._throttle()
-            try:
-                login_page = self.session.get(
-                    self._url(self.LOGIN_PATH),
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                    verify=self.verify_tls,
-                )
+        with self._lock:
+            login_page = None
+            login_text = ""
+            last_error: Exception | None = None
+            for attempt in range(3):
+                self._throttle()
+                try:
+                    login_page = self.session.get(
+                        self._url(self.LOGIN_PATH),
+                        timeout=self.timeout,
+                        allow_redirects=True,
+                        verify=self.verify_tls,
+                        stream=True,
+                    )
+                except requests.RequestException as exc:
+                    last_error = exc
+                    LOGGER.warning(
+                        "Fallo abriendo el login del router (intento %s/3): %s",
+                        attempt + 1,
+                        exc,
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+
+                login_text, read_error = self._read_response_text(login_page)
+                login_page.close()
+                if not login_text and read_error is not None:
+                    last_error = read_error
+                    login_page = None
+                    LOGGER.warning(
+                        "Respuesta vacía del login del router (intento %s/3): %s",
+                        attempt + 1,
+                        read_error,
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 break
-            except requests.RequestException as exc:
-                last_error = exc
-                LOGGER.warning(
-                    "Fallo abriendo el login del router (intento %s/3): %s",
-                    attempt + 1,
-                    exc,
+            if login_page is None:
+                raise RouterError(
+                    f"No se pudo abrir el login del router: {last_error}"
+                ) from last_error
+
+            if login_page.status_code != 200:
+                raise RouterAuthError(
+                    f"El login del router respondió HTTP {login_page.status_code}."
                 )
-                time.sleep(1.5 * (attempt + 1))
-        if login_page is None:
-            raise RouterError(
-                f"No se pudo abrir el login del router: {last_error}"
-            ) from last_error
 
-        if login_page.status_code != 200:
-            raise RouterAuthError(
-                f"El login del router respondió HTTP {login_page.status_code}."
-            )
-
-        sid_match = re.search(r"var\s+sid\s*=\s*'([^']+)'", login_page.text)
-        if not sid_match:
-            raise RouterAuthError(
-                "No se encontró el identificador de sesión (sid) en la página de login."
-            )
-        sid = sid_match.group(1)
-        password_hash = hashlib.md5(
-            f"{self.password}:{sid}".encode("utf-8")
-        ).hexdigest()
-
-        data = {
-            "sessionKey": "",
-            "syspasswd": password_hash,
-            "syspasswd_1": "",
-            "leaveBlur": "0",
-            "submitValue": "1",
-            "Submit": "Entrar",
-        }
-        response = None
-        last_error = None
-        for attempt in range(3):
-            self._throttle()
-            try:
-                response = self.session.post(
-                    self._url(self.LOGIN_PATH),
-                    data=data,
-                    headers={"Referer": self._url(self.LOGIN_PATH)},
-                    timeout=self.timeout,
-                    allow_redirects=False,
-                    verify=self.verify_tls,
+            sid_match = re.search(r"var\s+sid\s*=\s*'([^']+)'", login_text)
+            if not sid_match:
+                raise RouterAuthError(
+                    "No se encontró el identificador de sesión (sid) en la página de login."
                 )
+            sid = sid_match.group(1)
+            password_hash = hashlib.md5(
+                f"{self.password}:{sid}".encode("utf-8")
+            ).hexdigest()
+
+            data = {
+                "sessionKey": "",
+                "syspasswd": password_hash,
+                "syspasswd_1": "",
+                "leaveBlur": "0",
+                "submitValue": "1",
+                "Submit": "Entrar",
+            }
+            response = None
+            response_text = ""
+            last_error = None
+            for attempt in range(3):
+                self._throttle()
+                try:
+                    response = self.session.post(
+                        self._url(self.LOGIN_PATH),
+                        data=data,
+                        headers={"Referer": self._url(self.LOGIN_PATH)},
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                        verify=self.verify_tls,
+                        stream=True,
+                    )
+                except requests.RequestException as exc:
+                    last_error = exc
+                    LOGGER.warning(
+                        "Fallo enviando el login al router (intento %s/3): %s",
+                        attempt + 1,
+                        exc,
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+
+                response_text, read_error = self._read_response_text(response)
+                response.close()
+                if not response_text and read_error is not None:
+                    last_error = read_error
+                    response = None
+                    LOGGER.warning(
+                        "Respuesta vacía al enviar el login (intento %s/3): %s",
+                        attempt + 1,
+                        read_error,
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
                 break
-            except requests.RequestException as exc:
-                last_error = exc
-                LOGGER.warning(
-                    "Fallo enviando el login al router (intento %s/3): %s",
-                    attempt + 1,
-                    exc,
-                )
-                time.sleep(1.5 * (attempt + 1))
-        if response is None:
-            raise RouterError(
-                f"Error enviando el login al router: {last_error}"
-            ) from last_error
+            if response is None:
+                raise RouterError(
+                    f"Error enviando el login al router: {last_error}"
+                ) from last_error
 
-        if self.session.cookies.get("COOKIE_SESSION_KEY"):
-            LOGGER.info("Sesión del router iniciada correctamente.")
-            return
+            if self.session.cookies.get("COOKIE_SESSION_KEY"):
+                LOGGER.info("Sesión del router iniciada correctamente.")
+                return
 
-        text = response.text or ""
-        if "Password is wrong" in text or "Contraseña incorrecta" in text:
-            raise RouterAuthError("El router rechazó la contraseña configurada.")
-        raise RouterAuthError(
-            "El router no entregó la cookie de sesión. "
-            "Verifica ROUTER_PASSWORD y que el portal esté disponible."
-        )
+            if (
+                "Password is wrong" in response_text
+                or "Contraseña incorrecta" in response_text
+            ):
+                raise RouterAuthError("El router rechazó la contraseña configurada.")
+            raise RouterAuthError(
+                "El router no entregó la cookie de sesión. "
+                "Verifica ROUTER_PASSWORD y que el portal esté disponible."
+            )
 
     def _looks_like_login(self, text: str) -> bool:
         return "syspasswd" in text and "logIn_mhs.cgi" in text
+
+    def _looks_like_session_expired(self, text: str) -> bool:
+        """Detecta la página de sesión reemplazada que devuelve el router.
+
+        El portal admite una sola sesión. Cuando otro proceso entra, las
+        peticiones de la sesión anterior reciben HTTP 200 con un pequeño
+        HTML que redirige a ``logIn_soporte.cgi``.
+        """
+        if not text:
+            return False
+        lowered = text.lower()
+        if "login_soporte.cgi" in lowered:
+            return True
+        return (
+            "window.parent.location.href" in lowered
+            and "login" in lowered
+        )
 
     def _request(
         self,
@@ -211,68 +303,108 @@ class RouterClient:
 
         attempts = 3 if method.upper() == "GET" else 1
         response: requests.Response | None = None
+        response_text = ""
         last_error: Exception | None = None
-        for attempt in range(attempts):
-            self._throttle()
-            try:
-                response = self.session.request(
-                    method,
-                    self._url(path),
-                    data=data,
-                    headers=headers,
-                    timeout=self.timeout,
-                    allow_redirects=False,
-                    verify=self.verify_tls,
-                )
-                break
-            except requests.RequestException as exc:
-                last_error = exc
-                if attempt + 1 < attempts:
-                    LOGGER.warning(
-                        "Fallo de red en %s (intento %s/%s): %s",
-                        path,
-                        attempt + 1,
-                        attempts,
-                        exc,
+        with self._lock:
+            for attempt in range(attempts):
+                self._throttle()
+                try:
+                    response = self.session.request(
+                        method,
+                        self._url(path),
+                        data=data,
+                        headers=headers,
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                        verify=self.verify_tls,
+                        stream=True,
                     )
-                    time.sleep(1.2 * (attempt + 1))
-        if response is None:
-            raise RouterError(f"Error de red con {path}: {last_error}") from last_error
+                except requests.RequestException as exc:
+                    last_error = exc
+                    if attempt + 1 < attempts:
+                        LOGGER.warning(
+                            "Fallo de red en %s (intento %s/%s): %s",
+                            path,
+                            attempt + 1,
+                            attempts,
+                            exc,
+                        )
+                        time.sleep(1.2 * (attempt + 1))
+                    continue
 
-        if response.status_code in {301, 302, 303, 307, 308}:
-            location = response.headers.get("Location", "")
-            if retry_auth and ("login" in location.lower() or "logIn" in location):
-                LOGGER.info("La sesión del router expiró; reautenticando.")
+                response_text, read_error = self._read_response_text(response)
+                response.close()
+                if not response_text and read_error is not None:
+                    last_error = read_error
+                    response = None
+                    if attempt + 1 < attempts:
+                        LOGGER.warning(
+                            "Respuesta vacía en %s (intento %s/%s): %s",
+                            path,
+                            attempt + 1,
+                            attempts,
+                            read_error,
+                        )
+                        time.sleep(1.2 * (attempt + 1))
+                    continue
+                break
+            if response is None:
+                raise RouterError(
+                    f"Error de red con {path}: {last_error}"
+                ) from last_error
+
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("Location", "")
+                if retry_auth and ("login" in location.lower() or "logIn" in location):
+                    LOGGER.info("La sesión del router expiró; reautenticando.")
+                    self.login()
+                    return self._request(
+                        method, path, data=data, referer=referer, retry_auth=False
+                    )
+                raise RouterError(
+                    f"Redirección inesperada en {path}: "
+                    f"HTTP {response.status_code} -> {location}"
+                )
+
+            if response.status_code == 403 and retry_auth:
+                LOGGER.info("HTTP 403 en %s; reintentando con nueva sesión.", path)
                 self.login()
                 return self._request(
                     method, path, data=data, referer=referer, retry_auth=False
                 )
-            raise RouterError(
-                f"Redirección inesperada en {path}: HTTP {response.status_code} -> {location}"
-            )
 
-        if response.status_code == 403 and retry_auth:
-            LOGGER.info("HTTP 403 en %s; reintentando con nueva sesión.", path)
-            self.login()
-            return self._request(
-                method, path, data=data, referer=referer, retry_auth=False
-            )
-
-        if response.status_code >= 400:
-            raise RouterError(
-                f"El router respondió HTTP {response.status_code} en {path}."
-            )
-
-        if self._looks_like_login(response.text or ""):
-            if retry_auth:
-                LOGGER.info("El router devolvió el login en %s; reautenticando.", path)
-                self.login()
-                return self._request(
-                    method, path, data=data, referer=referer, retry_auth=False
+            if response.status_code >= 400:
+                raise RouterError(
+                    f"El router respondió HTTP {response.status_code} en {path}."
                 )
-            raise RouterAuthError(f"La sesión no es válida para {path}.")
 
-        return response
+            if self._looks_like_session_expired(response_text):
+                if retry_auth:
+                    LOGGER.info(
+                        "La sesión del router fue reemplazada por otra; "
+                        "reautenticando para %s.",
+                        path,
+                    )
+                    self.login()
+                    return self._request(
+                        method, path, data=data, referer=referer, retry_auth=False
+                    )
+                raise RouterAuthError(
+                    f"La sesión del router no es válida para {path}."
+                )
+
+            if self._looks_like_login(response_text):
+                if retry_auth:
+                    LOGGER.info(
+                        "El router devolvió el login en %s; reautenticando.", path
+                    )
+                    self.login()
+                    return self._request(
+                        method, path, data=data, referer=referer, retry_auth=False
+                    )
+                raise RouterAuthError(f"La sesión no es válida para {path}.")
+
+            return response
 
     # ------------------------------------------------------------------
     # Dispositivos conectados
@@ -565,16 +697,65 @@ class RouterClient:
             "GET", self.MAC_AUTH_MAIN_PATH, referer="/cgi-bin/indexmain.cgi"
         ).text
 
-    def get_mac_auth_mode(self, ssid_index: int = 0) -> int:
-        html = self._mac_auth_main()
+    @staticmethod
+    def _parse_mac_auth_mode(html: str, ssid_index: int) -> int | None:
+        """Extrae el modo del campo oculto (o del radio marcado como respaldo)."""
+        if not html:
+            return None
+
+        # Forma normal: <INPUT NAME="FltMacMode0" VALUE="0">
         match = re.search(
-            rf'NAME="FltMacMode{ssid_index}"\s+VALUE="(\d)"', html, re.I
+            rf"\bname\s*=\s*[\"']?FltMacMode{ssid_index}(?!\d)[\"']?"
+            rf"[^>]*?\bvalue\s*=\s*[\"']?(\d)",
+            html,
+            re.I,
         )
+        # Variante por si el router cambia el orden de los atributos.
         if not match:
-            raise RouterError(
-                f"No se pudo leer el modo de MAC Authentication para SSID {ssid_index}."
+            match = re.search(
+                rf"\bvalue\s*=\s*[\"']?(\d)[\"']?[^>]*?"
+                rf"\bname\s*=\s*[\"']?FltMacMode{ssid_index}(?!\d)[\"']?",
+                html,
+                re.I,
             )
-        return int(match.group(1))
+        if match:
+            return int(match.group(1))
+
+        # Último recurso: el radio del formulario que está seleccionado.
+        # En esta página el SSID 0 es el que se muestra por defecto.
+        if ssid_index == 0:
+            radio = re.search(
+                r"<input[^>]*\bname\s*=\s*[\"']?wlFltMacMode[\"']?[^>]*?"
+                r"\bvalue\s*=\s*[\"']?(\d)[\"']?[^>]*?\bchecked\b",
+                html,
+                re.I,
+            )
+            if radio:
+                return int(radio.group(1))
+        return None
+
+    def get_mac_auth_mode(self, ssid_index: int = 0) -> int:
+        last_length = 0
+        for attempt in range(3):
+            html = self._mac_auth_main()
+            last_length = len(html)
+            mode = self._parse_mac_auth_mode(html, ssid_index)
+            if mode is not None:
+                return mode
+            LOGGER.warning(
+                "Respuesta de MAC Authentication sin FltMacMode%s "
+                "(intento %s/3, %s bytes).",
+                ssid_index,
+                attempt + 1,
+                len(html),
+            )
+            if attempt < 2:
+                time.sleep(0.7)
+        raise RouterError(
+            f"No se pudo leer el modo de MAC Authentication para SSID "
+            f"{ssid_index} (respuesta de {last_length} bytes sin el campo "
+            f"FltMacMode{ssid_index})."
+        )
 
     def get_mac_auth_entries(
         self, mode: int | None = None, ssid_index: int = 0
@@ -582,15 +763,34 @@ class RouterClient:
         if mode is None:
             mode = self.get_mac_auth_mode(ssid_index)
         # El listado usa el estado de la última página cargada; se refresca primero.
-        self._mac_auth_main()
-        response = self._request(
-            "GET",
-            f"{self.MAC_AUTH_LIST_PATH}?flitermode={int(mode)}",
-            referer=self.MAC_AUTH_MAIN_PATH,
-        )
+        text = ""
+        for attempt in range(3):
+            self._mac_auth_main()
+            response = self._request(
+                "GET",
+                f"{self.MAC_AUTH_LIST_PATH}?flitermode={int(mode)}",
+                referer=self.MAC_AUTH_MAIN_PATH,
+            )
+            text = response.text
+            if "</table>" in text.lower():
+                break
+            LOGGER.warning(
+                "Lista de MACs incompleta (modo %s, intento %s/3, %s bytes).",
+                mode,
+                attempt + 1,
+                len(text),
+            )
+            if attempt < 2:
+                time.sleep(0.5)
+        else:
+            raise RouterError(
+                f"No se pudo leer la lista de MACs para el modo {mode} "
+                f"(respuesta de {len(text)} bytes)."
+            )
+
         found: set[str] = set()
         for raw in re.findall(
-            r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})", response.text
+            r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})", text
         ):
             try:
                 found.add(normalize_mac(raw))

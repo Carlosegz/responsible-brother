@@ -3,7 +3,7 @@
 ## Objetivo
 
 Bloquear automáticamente el proyector (`34:5E:08:51:DA:82`) cuando el proyector
-y la tablet (`9C:58:84:AB:A9:84`) estén conectados al mismo tiempo. El bloqueo
+y la tablet (`D6:17:FF:D1:DB:C4`) estén conectados al mismo tiempo. El bloqueo
 dura 2 horas y puede levantarse manualmente por minutos o por el resto del día. Todo queda
 auditado en SQLite y visible en un dashboard con gráficos.
 
@@ -21,7 +21,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
 - Base de datos `data/audit.db`.
 - Dashboard Flask con Chart.js, PIN y auditoría de actores.
 - Scripts CLI de bloqueo, desbloqueo, diagnóstico y smoke test.
-- Pruebas unitarias (20/20).
+- Pruebas unitarias (29/29).
 
 ## Hallazgos técnicos importantes
 
@@ -67,6 +67,36 @@ La configuración es **global para 2.4 GHz y 5 GHz**: al aplicarla desde la
 página de 2.4 GHz, el teléfono conectado en 5 GHz también quedó bloqueado. Por
 eso la automatización usa una sola configuración de MAC Authentication y cubre
 ambas bandas.
+
+### 4. Corrección del error “No se pudo leer el modo de MAC Authentication”
+
+Se encontraron dos causas que se refuerzan entre sí:
+
+1. **El router solo admite una sesión activa.** Si otro proceso inicia sesión
+   (un script, otra instancia o el portal abierto en el navegador), la sesión
+   anterior recibe HTTP 200 con una página de 385 bytes que redirige a
+   `logIn_soporte.cgi`. El código anterior intentaba leer `FltMacMode0` de esa
+   página y fallaba.
+2. **El router cierra la conexión TLS sin `close_notify`.** `urllib3` puede
+   lanzar un error al leer el último bloque aunque la respuesta haya llegado
+   completa. Además, el campo `FltMacMode0` está al byte ~8.552 de una página de
+   11.729 bytes; si se pierde el último bloque, el campo queda fuera.
+
+Correcciones aplicadas en `app/router.py`:
+
+- Lectura por streaming que conserva todo el cuerpo recibido aunque el cierre
+  TLS lance un error.
+- Detección de la página `logIn_soporte.cgi` y **reautenticación automática**
+  antes de reintentar la petición.
+- Lock reentrante para serializar el acceso del scheduler y del dashboard al
+  router.
+- Parseo flexible de `FltMacMode0` (orden de atributos, comillas y radio marcado
+  como respaldo) con reintentos y mensaje de diagnóstico con el tamaño recibido.
+- Reintento de la lista de MACs cuando la página llega incompleta.
+
+Resultado verificado con el router real: bloqueo manual de 10 minutos, robo de
+sesión entre bloqueo y desbloqueo, reautenticación automática y restauración a
+`mode=0` con la lista Deny vacía.
 
 ## Lógica implementada
 
@@ -127,8 +157,12 @@ ambas bandas.
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 20/20 OK |
+| `python -m unittest discover -s tests -v` | 29/29 OK |
 | Login real al router y lectura de clientes | OK |
+| Lectura de MAC Authentication con sesión reemplazada | OK, reautentica solo |
+| Lectura tolerante al cierre TLS abrupto | OK, conserva el cuerpo completo |
+| Bloqueo manual real del proyector por 10 minutos | OK, Deny + MAC correcta |
+| Desbloqueo real tras robo de sesión | OK, modo 0 y lista Deny vacía |
 | Lectura de reglas parentales | OK, 4 originales intactas |
 | MAC Authentication: Deny + agregar teléfono de prueba | OK, ping inalcanzable |
 | MAC Authentication: quitar MAC + restaurar Disable | OK, modo 0 y lista vacía |
@@ -160,7 +194,8 @@ app/web.py                  Flask, API y autenticación por PIN
 app/templates/              Dashboard y login
 app/static/                 CSS, JS y Chart.js local
 scripts/                    Scripts CLI
-tests/test_service.py       Pruebas unitarias
+tests/test_service.py       Pruebas de la lógica de automatización
+tests/test_router.py        Pruebas del cliente y recuperación de sesión
 README.md                   Guía de uso
 SUMMARY.md                  Este resumen
 ```
@@ -185,9 +220,12 @@ python scripts/unblock_day.py --actor "Nombre" --reason "Motivo" --minutes 45
 
 ## Notas
 
-- La MAC de la tablet se infirió de la lista original de dos dispositivos. Si no
-  corresponde, se cambia en `config.yaml`.
+- La MAC de la tablet está en `config.yaml`; si cambia el equipo, se actualiza
+  ahí.
 - `mac_auth.ssid_index: 0` corresponde a `ZAGU` / `ZAGU-5GHz`.
+- El portal admite una sola sesión. Si otro proceso o el navegador inicia
+  sesión, el cliente detecta la página de reemplazo y se reautentica solo.
+- El cierre TLS abrupto del router se tolera al leer las respuestas.
 - El PC debe estar encendido para que el scheduler funcione.
 - Si se expone el dashboard fuera de la LAN, usar HTTPS/VPN y cambiar el PIN.
 - Las advertencias `InsecureRequestWarning` son esperadas por el certificado

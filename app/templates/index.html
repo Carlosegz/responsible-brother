@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Auditoría de bloqueo MAC</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=2">
   <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=2"></script>
 </head>
 <body>
   <header class="topbar">
@@ -41,8 +41,9 @@
         <p class="eyebrow">Panel local</p>
         <h2>Estado del control automático</h2>
         <p class="hero__text">
-          Si el proyector y la tablet están conectados al mismo tiempo, el proyector
-          se bloquea durante {{ block_duration_hours|int }} horas. Puedes levantar el bloqueo por hoy desde aquí.
+          Si el proyector y la tablet están conectados al mismo tiempo, la automatización
+          bloquea el proyector. También puedes bloquear o desbloquear manualmente por
+          minutos o por el resto del día.
         </p>
       </div>
       <div class="hero__stats">
@@ -80,7 +81,7 @@
 
       <article class="card card--status">
         <div class="card__head">
-          <h3>Levantado por hoy</h3>
+          <h3>Desbloqueo activo</h3>
           <span class="badge badge--neutral" id="suppressionBadge">No</span>
         </div>
         <p class="card__value" id="suppressionStatus">Sin excepción</p>
@@ -100,25 +101,38 @@
       <div class="device-grid" id="deviceGrid"></div>
     </section>
 
-    <section class="action-card">
-      <div>
-        <p class="eyebrow">Acción manual</p>
-        <h3>Levantar el bloqueo por el resto del día</h3>
-        <p class="muted">
-          Se quita la MAC del proyector de la lista Deny y se restaura el modo de
-          MAC Authentication. No se volverá a bloquear hasta la medianoche. Queda
-          registrado tu nombre, IP y MAC si es posible resolverla.
-        </p>
-      </div>
-      <div class="action-card__form">
-        <label class="field">
-          <span>¿Quién levanta el bloqueo?</span>
-          <input id="actorInput" type="text" maxlength="80" placeholder="Ej: Juan Pérez" autocomplete="name">
-        </label>
-        <button class="button button--danger" id="openUnblockBtn" type="button">
-          Levantar bloqueo por hoy
-        </button>
-      </div>
+    <section class="grid grid--actions" aria-label="Acciones manuales">
+      <article class="action-card action-card--block">
+        <div>
+          <p class="eyebrow">Acción manual</p>
+          <h3>Bloquear proyector ahora</h3>
+          <p class="muted">
+            Solo se permite si el proyector y la tablet están conectados en este
+            momento. Elige una duración en minutos o hasta el final del día.
+          </p>
+        </div>
+        <div class="action-card__form">
+          <button class="button button--danger" id="openBlockBtn" type="button">
+            Bloquear proyector
+          </button>
+        </div>
+      </article>
+
+      <article class="action-card action-card--unblock">
+        <div>
+          <p class="eyebrow">Acción manual</p>
+          <h3>Levantar bloqueo</h3>
+          <p class="muted">
+            Quita la MAC del proyector de la lista Deny y pausa la automatización
+            por minutos o por el resto del día. Queda registrado quién lo hizo.
+          </p>
+        </div>
+        <div class="action-card__form">
+          <button class="button button--primary" id="openUnblockBtn" type="button">
+            Levantar bloqueo
+          </button>
+        </div>
+      </article>
     </section>
 
     <section class="grid grid--charts" aria-label="Gráficos">
@@ -201,28 +215,119 @@
     </footer>
   </main>
 
+  <dialog id="blockDialog" class="dialog">
+    <form method="dialog" id="blockForm">
+      <div class="dialog__head">
+        <div>
+          <p class="eyebrow">Confirmación auditada</p>
+          <h3>Bloquear proyector ahora</h3>
+        </div>
+        <button type="button" class="icon-button" id="closeBlockDialogBtn" aria-label="Cerrar">×</button>
+      </div>
+      <p class="muted">
+        Se agrega la MAC del proyector a la lista Deny de
+        <strong>MAC Authentication</strong> y se quita automáticamente al terminar
+        la duración. La regla de horario parental que ya tienes configurada no se
+        modifica.
+      </p>
+
+      <div class="connectivity" id="blockConnectivity">
+        <span class="badge badge--neutral" id="blockConnectivityBadge">Verificando…</span>
+        <span class="connectivity__text" id="blockConnectivityText">
+          Consultando el estado de proyector y tablet…
+        </span>
+        <button type="button" class="link-button" id="recheckConnectivityBtn">
+          Verificar de nuevo
+        </button>
+      </div>
+
+      <label class="field">
+        <span>Tu nombre <em>(obligatorio)</em></span>
+        <input id="blockActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez" autocomplete="name">
+      </label>
+      <label class="field">
+        <span>Motivo <em>(opcional)</em></span>
+        <textarea id="blockReason" rows="2" maxlength="300" placeholder="Ej: Ambos equipos están encendidos."></textarea>
+      </label>
+
+      <fieldset class="duration-fieldset">
+        <legend>Duración del bloqueo</legend>
+        <div class="duration-options">
+          <label class="duration-option">
+            <input type="radio" name="blockDurationMode" value="minutes" checked>
+            <span class="duration-option__body">
+              <strong>Por minutos</strong>
+              <span class="duration-input">
+                <input id="blockMinutes" type="number" min="1" max="1440" value="{{ block_duration_minutes }}" inputmode="numeric">
+                <span>min</span>
+              </span>
+            </span>
+          </label>
+          <label class="duration-option">
+            <input type="radio" name="blockDurationMode" value="rest_of_day">
+            <span class="duration-option__body">
+              <strong>Resto del día</strong>
+              <small>Hasta la medianoche local</small>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
+      <p class="tiny" id="blockAuditHint">Se guardará tu IP y, si se puede, tu MAC.</p>
+      <div class="dialog__actions">
+        <button type="button" class="button button--ghost" id="cancelBlockDialogBtn">Cancelar</button>
+        <button type="submit" class="button button--danger" id="confirmBlockBtn">Bloquear proyector</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="unblockDialog" class="dialog">
     <form method="dialog" id="unblockForm">
       <div class="dialog__head">
         <div>
           <p class="eyebrow">Confirmación auditada</p>
-          <h3>Levantar bloqueo por hoy</h3>
+          <h3>Levantar bloqueo</h3>
         </div>
         <button type="button" class="icon-button" id="closeDialogBtn" aria-label="Cerrar">×</button>
       </div>
       <p class="muted">
-        Esto elimina la entrada del proyector en <strong>MAC Authentication</strong> y evita nuevos
-        bloqueos automáticos hasta mañana. La regla de horario parental que ya tienes
-        configurada no se modifica.
+        Se quita la entrada del proyector en <strong>MAC Authentication</strong> y
+        se pausa la automatización por la duración seleccionada. La regla de horario
+        parental que ya tienes configurada no se modifica.
       </p>
+
       <label class="field">
         <span>Tu nombre <em>(obligatorio)</em></span>
         <input id="dialogActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez" autocomplete="name">
       </label>
       <label class="field">
         <span>Motivo <em>(opcional)</em></span>
-        <textarea id="dialogReason" rows="3" maxlength="300" placeholder="Ej: El proyector se usará para una tarea escolar."></textarea>
+        <textarea id="dialogReason" rows="2" maxlength="300" placeholder="Ej: El proyector se usará para una tarea escolar."></textarea>
       </label>
+
+      <fieldset class="duration-fieldset">
+        <legend>Duración del desbloqueo</legend>
+        <div class="duration-options">
+          <label class="duration-option">
+            <input type="radio" name="unblockDurationMode" value="minutes">
+            <span class="duration-option__body">
+              <strong>Por minutos</strong>
+              <span class="duration-input">
+                <input id="unblockMinutes" type="number" min="1" max="1440" value="60" inputmode="numeric">
+                <span>min</span>
+              </span>
+            </span>
+          </label>
+          <label class="duration-option">
+            <input type="radio" name="unblockDurationMode" value="rest_of_day" checked>
+            <span class="duration-option__body">
+              <strong>Resto del día</strong>
+              <small>Hasta la medianoche local</small>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
       <p class="tiny" id="dialogAuditHint">Se guardará tu IP y, si se puede, tu MAC.</p>
       <div class="dialog__actions">
         <button type="button" class="button button--ghost" id="cancelDialogBtn">Cancelar</button>

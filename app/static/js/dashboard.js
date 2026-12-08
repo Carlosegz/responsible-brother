@@ -20,7 +20,7 @@ const EVENT_BADGES = {
 const ACTION_LABELS = {
   blocked: "Bloqueado",
   active_block: "Bloqueo activo",
-  suppressed: "Levantado por hoy",
+  suppressed: "Automatización pausada",
   not_both_connected: "No ambos conectados",
   dry_run_block: "Dry-run: bloquearía",
   just_unblocked: "Bloqueo de 2 h finalizado",
@@ -135,21 +135,30 @@ function renderStatus(status, data) {
   }
 
   const active = status.active_block;
+  const openBlockBtn = document.getElementById("openBlockBtn");
   if (active) {
     setText("activeBlock", `${active.device_name || "Proyector"} bloqueado`);
     setText("blockDetail", `Fin previsto: ${active.planned_end_at_local || "—"}`);
     setText("blockRemaining", formatRemaining(active.remaining_seconds));
     setBadge("blockBadge", "Activo", "badge--danger");
+    if (openBlockBtn) {
+      openBlockBtn.disabled = true;
+      openBlockBtn.title = "Ya existe un bloqueo activo.";
+    }
   } else {
     setText("activeBlock", "Sin bloqueo");
     setText("blockDetail", "No hay ningún bloqueo de MAC activo.");
     setText("blockRemaining", "");
     setBadge("blockBadge", "No", "badge--neutral");
+    if (openBlockBtn) {
+      openBlockBtn.disabled = false;
+      openBlockBtn.title = "";
+    }
   }
 
   const suppression = status.suppression;
   if (suppression) {
-    setText("suppressionStatus", "Bloqueo levantado");
+    setText("suppressionStatus", "Automatización pausada");
     setText(
       "suppressionDetail",
       `No se bloqueará automáticamente hasta ${suppression.suppress_until_local}.`
@@ -158,7 +167,7 @@ function renderStatus(status, data) {
       "suppressionActor",
       `Por ${suppression.actor_name || "—"} · ${suppression.created_at_local || ""}`
     );
-    setBadge("suppressionBadge", "Sí", "badge--warning");
+    setBadge("suppressionBadge", "Activa", "badge--warning");
   } else {
     setText("suppressionStatus", "Sin excepción");
     setText("suppressionDetail", "La automatización sigue activa con normalidad.");
@@ -479,30 +488,199 @@ async function loadDashboard() {
   }
 }
 
-function openDialog() {
-  const dialog = document.getElementById("unblockDialog");
-  const actorInput = document.getElementById("dialogActor");
-  const reasonInput = document.getElementById("dialogReason");
+function setDialogOpen(dialogId, open) {
+  const dialog = document.getElementById(dialogId);
   if (!dialog) return;
-  if (actorInput) {
-    actorInput.value = state.data?.status?.active_block
-      ? localStorage.getItem("actorName") || document.getElementById("actorInput")?.value || ""
-      : localStorage.getItem("actorName") || document.getElementById("actorInput")?.value || "";
-  }
-  if (reasonInput) reasonInput.value = "";
-  if (typeof dialog.showModal === "function") {
-    dialog.showModal();
-    window.setTimeout(() => actorInput?.focus(), 50);
+  if (open) {
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "open");
+  } else if (typeof dialog.close === "function") {
+    dialog.close();
   } else {
-    dialog.setAttribute("open", "open");
+    dialog.removeAttribute("open");
   }
 }
 
-function closeDialog() {
-  const dialog = document.getElementById("unblockDialog");
-  if (!dialog) return;
-  if (typeof dialog.close === "function") dialog.close();
-  else dialog.removeAttribute("open");
+function setActorField(id, value) {
+  const field = document.getElementById(id);
+  if (field) field.value = value || "";
+}
+
+function getSavedActor() {
+  return localStorage.getItem("actorName") || "";
+}
+
+function setDurationInputState(radioName, inputId) {
+  const selected = document.querySelector(`input[name="${radioName}"]:checked`);
+  const input = document.getElementById(inputId);
+  if (input) input.disabled = !selected || selected.value === "rest_of_day";
+}
+
+function getDurationPayload(radioName, inputId) {
+  const selected = document.querySelector(`input[name="${radioName}"]:checked`);
+  const mode = selected ? selected.value : "minutes";
+  if (mode === "rest_of_day") return { duration_mode: "rest_of_day" };
+  const raw = document.getElementById(inputId)?.value;
+  const minutes = Number(raw);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+    throw new Error("Los minutos deben ser un número entero entre 1 y 1440.");
+  }
+  return { duration_mode: "minutes", minutes };
+}
+
+function durationText(payload) {
+  return payload.duration_mode === "rest_of_day"
+    ? "por el resto del día"
+    : `por ${payload.minutes} minutos`;
+}
+
+async function refreshConnectivity() {
+  const badge = document.getElementById("blockConnectivityBadge");
+  const text = document.getElementById("blockConnectivityText");
+  const confirm = document.getElementById("confirmBlockBtn");
+  const recheck = document.getElementById("recheckConnectivityBtn");
+  const box = document.getElementById("blockConnectivity");
+
+  if (badge) {
+    badge.textContent = "Verificando…";
+    badge.className = "badge badge--neutral";
+  }
+  if (text) text.textContent = "Consultando el estado de proyector y tablet…";
+  if (confirm) confirm.disabled = true;
+  if (recheck) recheck.disabled = true;
+  if (box) box.className = "connectivity";
+
+  try {
+    const response = await fetch("/api/connectivity", {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    const devices = Object.values(data.devices || {});
+    const online = devices.filter((device) => device.connected);
+    const missing = devices.filter((device) => !device.connected);
+    if (data.both_connected) {
+      if (badge) {
+        badge.textContent = "Ambos conectados";
+        badge.className = "badge badge--success";
+      }
+      if (text) {
+        text.textContent = `${online.map((device) => device.name).join(" y ")} conectados. Puedes bloquear ahora.`;
+      }
+      if (box) box.className = "connectivity connectivity--ok";
+      if (confirm) confirm.disabled = false;
+    } else {
+      if (badge) {
+        badge.textContent = "Falta conectar";
+        badge.className = "badge badge--danger";
+      }
+      if (text) {
+        text.textContent = missing.length
+          ? `Faltan: ${missing.map((device) => device.name).join(", ")}.`
+          : "No están ambos dispositivos conectados.";
+      }
+      if (box) box.className = "connectivity connectivity--bad";
+      if (confirm) confirm.disabled = true;
+    }
+  } catch (error) {
+    if (badge) {
+      badge.textContent = "Error";
+      badge.className = "badge badge--danger";
+    }
+    if (text) text.textContent = `No se pudo verificar: ${error.message}`;
+    if (box) box.className = "connectivity connectivity--bad";
+    if (confirm) confirm.disabled = true;
+  } finally {
+    if (recheck) recheck.disabled = false;
+  }
+}
+
+function openBlockDialog() {
+  const actor = getSavedActor();
+  setActorField("blockActor", actor);
+  const reason = document.getElementById("blockReason");
+  if (reason) reason.value = "";
+  const minutes = document.getElementById("blockMinutes");
+  const defaultMinutes = state.data?.meta?.block_duration_minutes || 120;
+  if (minutes) minutes.value = defaultMinutes;
+  const minuteRadio = document.querySelector('input[name="blockDurationMode"][value="minutes"]');
+  if (minuteRadio) minuteRadio.checked = true;
+  setDurationInputState("blockDurationMode", "blockMinutes");
+  setDialogOpen("blockDialog", true);
+  refreshConnectivity();
+  window.setTimeout(() => document.getElementById("blockActor")?.focus(), 60);
+}
+
+function closeBlockDialog() {
+  setDialogOpen("blockDialog", false);
+}
+
+function openUnblockDialog() {
+  const actor = getSavedActor();
+  setActorField("dialogActor", actor);
+  const reason = document.getElementById("dialogReason");
+  if (reason) reason.value = "";
+  const restRadio = document.querySelector('input[name="unblockDurationMode"][value="rest_of_day"]');
+  if (restRadio) restRadio.checked = true;
+  setDurationInputState("unblockDurationMode", "unblockMinutes");
+  setDialogOpen("unblockDialog", true);
+  window.setTimeout(() => document.getElementById("dialogActor")?.focus(), 60);
+}
+
+function closeUnblockDialog() {
+  setDialogOpen("unblockDialog", false);
+}
+
+async function submitBlock(event) {
+  event.preventDefault();
+  const actor = (document.getElementById("blockActor")?.value || "").trim();
+  const reason = (document.getElementById("blockReason")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para poder auditar el bloqueo.", "error");
+    return;
+  }
+
+  let duration;
+  try {
+    duration = getDurationPayload("blockDurationMode", "blockMinutes");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+
+  const confirmation = `Se bloqueará el proyector ${durationText(duration)}. ¿Continuar?`;
+  if (!window.confirm(confirmation)) return;
+
+  const button = document.getElementById("confirmBlockBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Procesando…";
+  }
+  try {
+    const response = await fetch("/api/block-now", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ actor, reason: reason || null, ...duration }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    localStorage.setItem("actorName", actor);
+    closeBlockDialog();
+    toast(data.message || "Proyector bloqueado.", "success");
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo bloquear: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Bloquear proyector";
+    }
+  }
 }
 
 async function submitUnblock(event) {
@@ -514,10 +692,18 @@ async function submitUnblock(event) {
     return;
   }
 
+  let duration;
+  try {
+    duration = getDurationPayload("unblockDurationMode", "unblockMinutes");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+
   const hasActive = Boolean(state.data?.status?.active_block);
   const confirmation = hasActive
-    ? "Se levantará el bloqueo activo y no se volverá a bloquear hasta mañana. ¿Continuar?"
-    : "No hay un bloqueo activo. Se omitirán los bloqueos automáticos hasta mañana. ¿Continuar?";
+    ? `Se levantará el bloqueo activo y la automatización se pausará ${durationText(duration)}. ¿Continuar?`
+    : `No hay un bloqueo activo. La automatización se pausará ${durationText(duration)}. ¿Continuar?`;
   if (!window.confirm(confirmation)) return;
 
   const button = document.getElementById("confirmUnblockBtn");
@@ -526,20 +712,18 @@ async function submitUnblock(event) {
     button.textContent = "Procesando…";
   }
   try {
-    const response = await fetch("/api/unblock-day", {
+    const response = await fetch("/api/unblock", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ actor, reason: reason || null }),
+      body: JSON.stringify({ actor, reason: reason || null, ...duration }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok) {
       throw new Error(data.error || `HTTP ${response.status}`);
     }
     localStorage.setItem("actorName", actor);
-    const actorField = document.getElementById("actorInput");
-    if (actorField) actorField.value = actor;
-    closeDialog();
-    toast(data.message || "Bloqueo levantado por hoy.", "success");
+    closeUnblockDialog();
+    toast(data.message || "Bloqueo levantado.", "success");
     await loadDashboard();
   } catch (error) {
     toast(`No se pudo levantar el bloqueo: ${error.message}`, "error");
@@ -555,22 +739,54 @@ function setup() {
   const refreshBtn = document.getElementById("refreshBtn");
   if (refreshBtn) refreshBtn.addEventListener("click", loadDashboard);
 
-  const openBtn = document.getElementById("openUnblockBtn");
-  if (openBtn) openBtn.addEventListener("click", openDialog);
+  const openBlockBtn = document.getElementById("openBlockBtn");
+  if (openBlockBtn) openBlockBtn.addEventListener("click", openBlockDialog);
+
+  const openUnblockBtn = document.getElementById("openUnblockBtn");
+  if (openUnblockBtn) openUnblockBtn.addEventListener("click", openUnblockDialog);
+
+  const closeBlockBtn = document.getElementById("closeBlockDialogBtn");
+  if (closeBlockBtn) closeBlockBtn.addEventListener("click", closeBlockDialog);
+  const cancelBlockBtn = document.getElementById("cancelBlockDialogBtn");
+  if (cancelBlockBtn) cancelBlockBtn.addEventListener("click", closeBlockDialog);
+  const blockForm = document.getElementById("blockForm");
+  if (blockForm) blockForm.addEventListener("submit", submitBlock);
+  const recheckBtn = document.getElementById("recheckConnectivityBtn");
+  if (recheckBtn) recheckBtn.addEventListener("click", refreshConnectivity);
 
   const closeBtn = document.getElementById("closeDialogBtn");
-  if (closeBtn) closeBtn.addEventListener("click", closeDialog);
-
+  if (closeBtn) closeBtn.addEventListener("click", closeUnblockDialog);
   const cancelBtn = document.getElementById("cancelDialogBtn");
-  if (cancelBtn) cancelBtn.addEventListener("click", closeDialog);
+  if (cancelBtn) cancelBtn.addEventListener("click", closeUnblockDialog);
+  const unblockForm = document.getElementById("unblockForm");
+  if (unblockForm) unblockForm.addEventListener("submit", submitUnblock);
 
-  const form = document.getElementById("unblockForm");
-  if (form) form.addEventListener("submit", submitUnblock);
+  document
+    .querySelectorAll('input[name="blockDurationMode"], input[name="unblockDurationMode"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", () => {
+        setDurationInputState("blockDurationMode", "blockMinutes");
+        setDurationInputState("unblockDurationMode", "unblockMinutes");
+      });
+    });
 
-  const savedActor = localStorage.getItem("actorName");
-  const actorInput = document.getElementById("actorInput");
-  if (savedActor && actorInput) actorInput.value = savedActor;
+  document.getElementById("blockMinutes")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="blockDurationMode"][value="minutes"]');
+    if (radio) {
+      radio.checked = true;
+      setDurationInputState("blockDurationMode", "blockMinutes");
+    }
+  });
+  document.getElementById("unblockMinutes")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="unblockDurationMode"][value="minutes"]');
+    if (radio) {
+      radio.checked = true;
+      setDurationInputState("unblockDurationMode", "unblockMinutes");
+    }
+  });
 
+  setDurationInputState("blockDurationMode", "blockMinutes");
+  setDurationInputState("unblockDurationMode", "unblockMinutes");
   loadDashboard();
   window.setInterval(loadDashboard, 30000);
 }

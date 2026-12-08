@@ -267,7 +267,7 @@ class Database:
             return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
-    # Supresión por el resto del día
+    # Supresión temporal (minutos o resto del día)
     # ------------------------------------------------------------------
     def create_suppression(
         self,

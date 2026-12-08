@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Bloquea manualmente el proyector durante la duración configurada."""
+"""Bloquea manualmente el proyector por minutos o por el resto del día."""
 
 from __future__ import annotations
 
@@ -20,10 +20,30 @@ from app.router import RouterError  # noqa: E402
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Crea un bloqueo manual del dispositivo objetivo."
+        description=(
+            "Crea un bloqueo manual del proyector. Por defecto exige que el "
+            "proyector y la tablet estén conectados."
+        )
     )
     parser.add_argument("--actor", required=True, help="Nombre de quien bloquea.")
     parser.add_argument("--reason", default=None, help="Motivo opcional.")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument(
+        "--minutes",
+        type=int,
+        default=None,
+        help="Duración en minutos (1-1440). Si se omite, usa 2 horas.",
+    )
+    duration.add_argument(
+        "--rest-of-day",
+        action="store_true",
+        help="Bloquear hasta la medianoche local.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Permite bloquear aunque ambos dispositivos no estén conectados.",
+    )
     parser.add_argument("--config", type=str, default=None, help="Ruta a config.yaml.")
     args = parser.parse_args()
 
@@ -35,7 +55,16 @@ def main() -> int:
             source="script",
             router_host=router_host,
         )
-        result = context.service.manual_block(actor, reason=args.reason)
+        result = context.service.manual_block(
+            actor,
+            reason=args.reason,
+            duration_minutes=args.minutes,
+            until_end_of_day=args.rest_of_day,
+            require_both_connected=not args.force,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
     except RouterError as exc:
         print(
             json.dumps(

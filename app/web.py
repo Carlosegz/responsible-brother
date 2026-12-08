@@ -41,6 +41,47 @@ def _safe_next(value: str | None) -> str:
     return value
 
 
+def _actor_from_request(actor_name: str, config: AppConfig):
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    remote_ip = (
+        forwarded.split(",")[0].strip()
+        if forwarded
+        else (request.remote_addr or "")
+    )
+    router_host = urlparse(config.router_base_url).hostname or "192.168.1.1"
+    return build_actor(
+        actor_name,
+        source="dashboard",
+        ip=remote_ip or None,
+        user_agent=request.user_agent.string,
+        router_host=router_host,
+    )
+
+
+def _parse_duration(
+    payload: dict[str, Any], *, default_rest_of_day: bool
+) -> tuple[int | None, bool]:
+    mode = str(payload.get("duration_mode") or "").strip().lower()
+    if not mode:
+        return None, bool(default_rest_of_day)
+    if mode in {"rest_of_day", "day", "resto_del_dia"}:
+        return None, True
+    if mode != "minutes":
+        raise ValueError(
+            "Duración inválida. Usa 'minutes' o 'rest_of_day'."
+        )
+    raw = payload.get("minutes")
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("Indica la cantidad de minutos.")
+    try:
+        minutes = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Los minutos deben ser un número entero.") from exc
+    if minutes < 1 or minutes > 1440:
+        raise ValueError("Los minutos deben estar entre 1 y 1440.")
+    return minutes, False
+
+
 def create_app(service: AutomationService, config: AppConfig) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     app.secret_key = config.secret_key
@@ -98,6 +139,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             timezone=config.timezone_name,
             check_interval_minutes=config.check_interval_minutes,
             block_duration_hours=config.block_duration_hours,
+            block_duration_minutes=int(round(config.block_duration_hours * 60)),
         )
 
     @app.route("/api/dashboard")
@@ -141,6 +183,9 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                     "timezone": config.timezone_name,
                     "check_interval_minutes": config.check_interval_minutes,
                     "block_duration_hours": config.block_duration_hours,
+                    "block_duration_minutes": int(
+                        round(config.block_duration_hours * 60)
+                    ),
                     "target_device": config.target_device,
                     "target_name": config.target.name,
                     "target_mac": config.target.mac_normalized,
@@ -153,8 +198,92 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_status() -> Any:
         return jsonify({"ok": True, "status": service.get_status()})
 
+    @app.route("/api/connectivity")
+    def api_connectivity() -> Any:
+        try:
+            devices, both_connected = service.get_connected_devices()
+            return jsonify(
+                {
+                    "ok": True,
+                    "both_connected": both_connected,
+                    "devices": devices,
+                    "checked_at_local": service.format_local(service.now_utc()),
+                }
+            )
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router consultando conectividad.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"No se pudo consultar el router: {exc}",
+                    }
+                ),
+                502,
+            )
+
+    @app.route("/api/block-now", methods=["POST"])
+    def api_block_now() -> Any:
+        payload = request.get_json(silent=True) or {}
+        actor_name = str(payload.get("actor") or "").strip()
+        reason = str(payload.get("reason") or "").strip() or None
+        if not actor_name:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "Debes indicar tu nombre para registrar el bloqueo.",
+                    }
+                ),
+                400,
+            )
+        try:
+            duration_minutes, until_end_of_day = _parse_duration(
+                payload, default_rest_of_day=False
+            )
+            actor = _actor_from_request(actor_name, config)
+            result = service.manual_block(
+                actor,
+                reason=reason,
+                duration_minutes=duration_minutes,
+                until_end_of_day=until_end_of_day,
+                require_both_connected=True,
+            )
+            LOGGER.info(
+                "Bloqueo manual desde dashboard por %s (%s / %s).",
+                actor.name,
+                actor.ip,
+                actor.mac,
+            )
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al bloquear manualmente.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"No se pudo bloquear en el router: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado en el bloqueo manual.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "Error inesperado al bloquear. Revisa los logs.",
+                    }
+                ),
+                500,
+            )
+
+    @app.route("/api/unblock", methods=["POST"])
     @app.route("/api/unblock-day", methods=["POST"])
-    def api_unblock_day() -> Any:
+    def api_unblock() -> Any:
         payload = request.get_json(silent=True) or {}
         actor_name = str(payload.get("actor") or "").strip()
         reason = str(payload.get("reason") or "").strip() or None
@@ -168,23 +297,17 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 ),
                 400,
             )
-
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        remote_ip = (
-            forwarded.split(",")[0].strip()
-            if forwarded
-            else (request.remote_addr or "")
-        )
-        router_host = urlparse(config.router_base_url).hostname or "192.168.1.1"
         try:
-            actor = build_actor(
-                actor_name,
-                source="dashboard",
-                ip=remote_ip or None,
-                user_agent=request.user_agent.string,
-                router_host=router_host,
+            duration_minutes, until_end_of_day = _parse_duration(
+                payload, default_rest_of_day=True
             )
-            result = service.unblock_for_day(actor, reason=reason)
+            actor = _actor_from_request(actor_name, config)
+            result = service.unblock_for_day(
+                actor,
+                reason=reason,
+                duration_minutes=duration_minutes,
+                until_end_of_day=until_end_of_day,
+            )
             LOGGER.info(
                 "Desbloqueo manual desde dashboard por %s (%s / %s).",
                 actor.name,

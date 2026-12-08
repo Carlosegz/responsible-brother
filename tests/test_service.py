@@ -238,6 +238,89 @@ class AutomationServiceTests(unittest.TestCase):
         self.assertEqual(event["actor_name"], "Carlos")
         self.assertIn(PROJECTOR, self.router.mac_auth_entries)
 
+    def test_manual_block_custom_minutes(self):
+        actor = ActorContext(name="Carlos", ip="192.168.1.70", source="script")
+        result = self.service.manual_block(
+            actor,
+            reason="Solo 30 minutos",
+            duration_minutes=30,
+            now=self.t0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertIn("30 minutos", result["duration_label"])
+        active = self.db.get_active_block()
+        self.assertEqual(
+            datetime.fromisoformat(active["planned_end_at"]),
+            self.t0 + timedelta(minutes=30),
+        )
+        self.assertIn("30 minutos", self.db.recent_events()[0]["message"])
+
+    def test_manual_block_rest_of_day(self):
+        actor = ActorContext(name="Carlos", source="script")
+        result = self.service.manual_block(
+            actor,
+            until_end_of_day=True,
+            now=self.t0,
+        )
+        self.assertTrue(result["ok"])
+        active = self.db.get_active_block()
+        expected = self.service.next_local_midnight(self.t0)
+        self.assertEqual(datetime.fromisoformat(active["planned_end_at"]), expected)
+        self.assertIn("resto del día", result["duration_label"])
+
+    def test_manual_block_requires_both_connected(self):
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+        actor = ActorContext(name="Carlos", source="script")
+        with self.assertRaises(ValueError):
+            self.service.manual_block(actor, now=self.t0)
+        self.assertIsNone(self.db.get_active_block())
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_manual_block_force_without_both_connected(self):
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+        actor = ActorContext(name="Carlos", source="script")
+        result = self.service.manual_block(
+            actor,
+            duration_minutes=15,
+            require_both_connected=False,
+            now=self.t0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertIsNotNone(self.db.get_active_block())
+
+    def test_manual_block_already_active(self):
+        actor = ActorContext(name="Carlos", source="script")
+        first = self.service.manual_block(actor, now=self.t0)
+        second = self.service.manual_block(actor, now=self.t0 + timedelta(minutes=5))
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["already_active"])
+        self.assertEqual(len(self.db.recent_blocks()), 1)
+
+    def test_unblock_for_minutes_resumes_automation_after_deadline(self):
+        self.service.check_cycle(now=self.t0)
+        actor = ActorContext(name="Ana", source="script")
+        result = self.service.unblock_for_day(
+            actor,
+            duration_minutes=30,
+            now=self.t0 + timedelta(minutes=30),
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["suppression_mode"], "minutes")
+        suppression = self.db.get_active_suppression(
+            self.t0 + timedelta(minutes=31)
+        )
+        self.assertIsNotNone(suppression)
+        until = datetime.fromisoformat(suppression["suppress_until"])
+        self.assertEqual(until, self.t0 + timedelta(minutes=60))
+
+        blocked = self.service.check_cycle(now=self.t0 + timedelta(minutes=45))
+        self.assertEqual(blocked["action"], "suppressed")
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+
+        blocked = self.service.check_cycle(now=self.t0 + timedelta(minutes=61))
+        self.assertEqual(blocked["action"], "blocked")
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
     def test_active_block_is_reapplied_if_router_lost_it(self):
         self.service.check_cycle(now=self.t0)
         # Simula un reinicio del router que borra la configuración de MAC Auth.

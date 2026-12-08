@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Levanta el bloqueo automático y lo desactiva hasta la medianoche local."""
+"""Levanta el bloqueo por minutos o por el resto del día."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ from app.router import RouterError  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Levanta el bloqueo del proyector y evita nuevos bloqueos automáticos "
-            "hasta la medianoche local."
+            "Levanta el bloqueo del proyector y evita nuevos bloqueos por el "
+            "tiempo indicado. Sin opciones, usa el resto del día."
         )
     )
     parser.add_argument(
@@ -33,6 +33,18 @@ def main() -> int:
     parser.add_argument("--reason", default=None, help="Motivo opcional del desbloqueo.")
     parser.add_argument("--actor-ip", default=None, help="IP del actor (opcional).")
     parser.add_argument("--actor-mac", default=None, help="MAC del actor (opcional).")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument(
+        "--minutes",
+        type=int,
+        default=None,
+        help="Desbloquear solo durante N minutos (1-1440).",
+    )
+    duration.add_argument(
+        "--rest-of-day",
+        action="store_true",
+        help="Desbloquear hasta la medianoche local (comportamiento por defecto).",
+    )
     parser.add_argument("--config", type=str, default=None, help="Ruta a config.yaml.")
     args = parser.parse_args()
 
@@ -46,7 +58,12 @@ def main() -> int:
             mac=args.actor_mac,
             router_host=router_host,
         )
-        result = context.service.unblock_for_day(actor, reason=args.reason)
+        result = context.service.unblock_for_day(
+            actor,
+            reason=args.reason,
+            duration_minutes=args.minutes,
+            until_end_of_day=args.rest_of_day,
+        )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1

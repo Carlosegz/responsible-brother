@@ -74,6 +74,22 @@ class AutomationService:
             timezone.utc
         )
 
+    @staticmethod
+    def _validate_manual_duration(
+        duration_minutes: int | None, until_end_of_day: bool
+    ) -> None:
+        if duration_minutes is not None and until_end_of_day:
+            raise ValueError(
+                "Elige una sola opción de duración: minutos o resto del día."
+            )
+        if duration_minutes is not None:
+            if isinstance(duration_minutes, bool) or not isinstance(
+                duration_minutes, int
+            ):
+                raise ValueError("Los minutos deben ser un número entero.")
+            if duration_minutes < 1 or duration_minutes > 1440:
+                raise ValueError("Los minutos deben estar entre 1 y 1440.")
+
     # ------------------------------------------------------------------
     # Estado / errores
     # ------------------------------------------------------------------
@@ -360,8 +376,8 @@ class AutomationService:
                 devices=devices,
                 action="suppressed",
                 message=(
-                    "El bloqueo está levantado por el resto del día; "
-                    "no se volverá a bloquear hasta mañana."
+                    "La automatización está pausada hasta "
+                    f"{self.format_local(suppression['suppress_until'])}."
                 ),
             )
             self._set_last_check(result)
@@ -498,23 +514,47 @@ class AutomationService:
         self,
         actor: ActorContext,
         reason: str | None = None,
+        *,
+        duration_minutes: int | None = None,
+        until_end_of_day: bool = False,
+        require_both_connected: bool = True,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
+        self._validate_manual_duration(duration_minutes, until_end_of_day)
+
         active = self.db.get_active_block()
         if active:
             return {
                 "ok": True,
                 "already_active": True,
                 "block_id": active["id"],
+                "planned_end_local": self.format_local(active["planned_end_at"]),
                 "message": "Ya existe un bloqueo activo.",
             }
+
+        if require_both_connected:
+            devices, both_connected = self.get_connected_devices()
+            if not both_connected:
+                raise ValueError(
+                    "El proyector y la tablet no están conectados en este momento. "
+                    "El bloqueo manual solo se permite cuando ambos están activos."
+                )
+
+        if until_end_of_day:
+            planned_end = self.next_local_midnight(moment)
+            duration_label = "por el resto del día"
+        elif duration_minutes is not None:
+            planned_end = moment + timedelta(minutes=duration_minutes)
+            duration_label = f"por {duration_minutes} minutos"
+        else:
+            planned_end = moment + timedelta(hours=self.config.block_duration_hours)
+            duration_label = f"por {self.config.block_duration_hours:g} horas"
 
         router_state = self.router.prepare_mac_auth_block(
             self.config.target.mac_normalized,
             ssid_index=self.config.mac_auth_ssid_index,
         )
-        planned_end = moment + timedelta(hours=self.config.block_duration_hours)
         try:
             block_id = self.db.create_block(
                 mac=self.config.target.mac_normalized,
@@ -524,9 +564,10 @@ class AutomationService:
                 trigger="manual",
                 router_rule_name=f"MAC_AUTH_SSID{self.config.mac_auth_ssid_index}",
                 router_state=json.dumps(router_state, ensure_ascii=False),
-                details=actor.as_details(),
+                details=f"{actor.as_details()}; duración={duration_label}",
             )
-            message = reason or "Bloqueo manual solicitado."
+            base_message = reason or "Bloqueo manual solicitado."
+            message = f"{base_message} ({duration_label})"
             self.db.add_event(
                 event_type="block",
                 block_id=block_id,
@@ -552,26 +593,49 @@ class AutomationService:
                 )
             raise
         self.db.set_state("autoblock_cooldown_until", "")
-        LOGGER.info("Bloqueo manual %s creado por %s.", block_id, actor.name)
+        LOGGER.info(
+            "Bloqueo manual %s creado por %s (%s).", block_id, actor.name, duration_label
+        )
         return {
             "ok": True,
             "already_active": False,
             "block_id": block_id,
             "planned_end_local": self.format_local(planned_end),
-            "message": f"{self.config.target.name} bloqueado manualmente.",
+            "duration_label": duration_label,
+            "message": f"{self.config.target.name} bloqueado {duration_label}.",
         }
 
     def unblock_for_day(
         self,
         actor: ActorContext,
         reason: str | None = None,
+        *,
+        duration_minutes: int | None = None,
+        until_end_of_day: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Levanta el bloqueo y evita nuevos bloqueos hasta la medianoche local."""
+        """Levanta el bloqueo y evita nuevos bloqueos por el tiempo elegido.
+
+        Sin argumentos de duración mantiene el comportamiento histórico:
+        levantar el bloqueo por el resto del día local.
+        """
         moment = ensure_utc(now or self.now_utc())
+        self._validate_manual_duration(duration_minutes, until_end_of_day)
         local_date = self.local_now(moment).date().isoformat()
         active = self.db.get_active_block()
-        suppression_until = self.next_local_midnight(moment)
+
+        if until_end_of_day:
+            suppression_until = self.next_local_midnight(moment)
+            duration_label = "por el resto del día"
+            suppression_mode = "rest_of_day"
+        elif duration_minutes is not None:
+            suppression_until = moment + timedelta(minutes=duration_minutes)
+            duration_label = f"por {duration_minutes} minutos"
+            suppression_mode = "minutes"
+        else:
+            suppression_until = self.next_local_midnight(moment)
+            duration_label = "por el resto del día"
+            suppression_mode = "rest_of_day"
 
         if active:
             try:
@@ -587,7 +651,7 @@ class AutomationService:
                 int(active["id"]),
                 ended_at=moment,
                 reason="manual",
-                details=actor.as_details(),
+                details=f"{actor.as_details()}; desbloqueo {duration_label}",
             )
             self.db.add_event(
                 event_type="unblock",
@@ -602,7 +666,7 @@ class AutomationService:
                 source=actor.source,
                 message=(
                     reason
-                    or "Bloqueo levantado manualmente por el resto del día."
+                    or f"Bloqueo levantado manualmente {duration_label}."
                 ),
                 created_at=moment,
             )
@@ -621,7 +685,7 @@ class AutomationService:
                 source=actor.source,
                 message=(
                     reason
-                    or "No había bloqueo activo; se desactiva la automatización por hoy."
+                    or f"No había bloqueo activo; se desactiva la automatización {duration_label}."
                 ),
                 created_at=moment,
             )
@@ -640,18 +704,21 @@ class AutomationService:
             created_at=moment,
         )
         LOGGER.info(
-            "Desbloqueo manual por %s; supresión hasta %s.",
+            "Desbloqueo manual por %s; supresión %s hasta %s.",
             actor.name,
+            duration_label,
             self.format_local(suppression_until),
         )
         return {
             "ok": True,
             "event_type": event_type,
             "block_id": block_id,
+            "suppression_mode": suppression_mode,
+            "duration_label": duration_label,
             "suppressed_until_local": self.format_local(suppression_until),
             "message": (
-                "Bloqueo levantado. No se volverá a bloquear automáticamente "
-                "hasta mañana."
+                f"Bloqueo levantado {duration_label}. "
+                "La automatización se reanudará al terminar ese plazo."
             ),
         }
 

@@ -4,7 +4,7 @@
 
 Bloquear automáticamente el proyector (`34:5E:08:51:DA:82`) cuando el proyector
 y la tablet (`9C:58:84:AB:A9:84`) estén conectados al mismo tiempo. El bloqueo
-dura 2 horas y puede levantarse manualmente por el resto del día. Todo queda
+dura 2 horas y puede levantarse manualmente por minutos o por el resto del día. Todo queda
 auditado en SQLite y visible en un dashboard con gráficos.
 
 ## Resultado
@@ -14,12 +14,14 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
 - Scheduler cada 30 minutos.
 - Expiración automática cada 30 segundos (para respetar las 2 horas).
 - Bloqueo real mediante **MAC Authentication** del router en modo **Deny**.
+- Botón **Bloquear ahora** con duración en minutos o resto del día.
+- Botón **Levantar bloqueo** con duración en minutos o resto del día.
 - Restauración del modo previo al desbloquear.
-- Desbloqueo manual con supresión hasta medianoche.
+- Desbloqueo manual con supresión temporal o hasta medianoche.
 - Base de datos `data/audit.db`.
 - Dashboard Flask con Chart.js, PIN y auditoría de actores.
 - Scripts CLI de bloqueo, desbloqueo, diagnóstico y smoke test.
-- Pruebas unitarias (14/14).
+- Pruebas unitarias (20/20).
 
 ## Hallazgos técnicos importantes
 
@@ -84,12 +86,17 @@ ambas bandas.
    - Quita la MAC de la lista Deny.
    - Restaura el modo anterior.
    - Cierra el bloqueo activo (si existe).
-   - Crea una supresión hasta la medianoche local.
+   - Crea una supresión por minutos o hasta la medianoche local.
    - Registra actor, IP, MAC y user-agent.
-5. Si no hay bloqueo activo y se pulsa el botón, se registra una excepción
-   `manual_skip` y se suprime la automatización hasta mañana. En ese caso no se
-   toca MAC Authentication.
-6. Si el modo de MAC Authentication está en **Allow**, la automatización
+5. Bloqueo manual:
+   - Consulta la conectividad actual y solo permite si ambos equipos están
+     conectados.
+   - Activa Deny y agrega la MAC.
+   - Registra la duración elegida (minutos o resto del día).
+   - Al terminar, se quita la MAC y se restaura el modo anterior.
+6. Si no hay bloqueo activo y se pulsa el botón de desbloqueo, se registra una
+   excepción `manual_skip` y se pausa la automatización por el tiempo elegido.
+7. Si el modo de MAC Authentication está en **Allow**, la automatización
    rechaza la operación para no invertir la política de acceso.
 
 ## Base de datos
@@ -107,23 +114,29 @@ ambas bandas.
 
 - URL: `http://localhost:8080`
 - PIN inicial: `795522` (configurable en `.env` como `DASHBOARD_PIN`).
-- Estado de dispositivos, bloqueo activo, tiempo restante y excepción del día.
+- Estado de dispositivos, bloqueo activo, tiempo restante y pausa activa.
 - Tres gráficos: eventos por día, motivos de desbloqueo y desbloqueos por actor.
 - Tablas de bloqueos recientes y auditoría.
-- Botón **Levantar bloqueo por hoy** con nombre y motivo.
-- La acción del dashboard llama al mismo servicio que `scripts/unblock_day.py`.
+- Botón **Bloquear proyector** con duración en minutos o resto del día.
+- Botón **Levantar bloqueo** con duración en minutos o resto del día.
+- El diálogo de bloqueo consulta la conectividad en vivo y deshabilita la
+  confirmación si falta proyector o tablet.
+- La acción del dashboard llama al mismo servicio que los scripts.
 
 ## Pruebas realizadas
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 14/14 OK |
+| `python -m unittest discover -s tests -v` | 20/20 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura de reglas parentales | OK, 4 originales intactas |
 | MAC Authentication: Deny + agregar teléfono de prueba | OK, ping inalcanzable |
 | MAC Authentication: quitar MAC + restaurar Disable | OK, modo 0 y lista vacía |
 | Configuración desde página 2.4 GHz bloqueando cliente 5 GHz | OK (configuración global) |
 | E2E del servicio: bloqueo, BD, desbloqueo manual | OK |
+| API `/api/block-now` con duración de 30 minutos | OK |
+| API `/api/unblock` con pausa de 15 minutos | OK |
+| UI: dos acciones, selector de duración y conectividad en vivo | OK, sin errores JS |
 | `check_now.py --dry-run` | OK |
 | Dashboard en navegador, login por PIN y gráficos | OK, sin errores JS |
 
@@ -164,10 +177,10 @@ Para probar sin bloquear:
 python scripts/check_now.py --dry-run
 ```
 
-Para levantar el bloqueo por hoy:
+Para levantar el bloqueo, por ejemplo 45 minutos:
 
 ```powershell
-python scripts/unblock_day.py --actor "Nombre" --reason "Motivo"
+python scripts/unblock_day.py --actor "Nombre" --reason "Motivo" --minutes 45
 ```
 
 ## Notas

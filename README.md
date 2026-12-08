@@ -7,7 +7,9 @@ y la **tablet** están conectados al mismo tiempo y bloquea el proyector durante
 - Verificación de dispositivos cada **30 minutos** por 2.4 GHz y 5 GHz.
 - Bloqueo por MAC usando **MAC Authentication** del router (modo Deny).
 - Desbloqueo automático a las 2 horas.
-- Botón y script para **levantar el bloqueo por el resto del día**.
+- Botón para **bloquear ahora** cuando ambos equipos están conectados, con
+  duración en minutos o hasta el final del día.
+- Botón y script para **levantar el bloqueo** por minutos o por el resto del día.
 - Auditoría en **SQLite** con timestamps, actor, IP, MAC y user-agent.
 - Dashboard web con gráficos, tablas y acción manual protegida por PIN.
 - Las reglas parentales por horario que ya tienes configuradas **no se tocan**.
@@ -72,8 +74,8 @@ encender el PC, crea una tarea en el **Programador de tareas** que ejecute
 
 | Script | Uso |
 |---|---|
-| `scripts/unblock_day.py` | Levanta el bloqueo y evita bloqueos automáticos hasta medianoche. |
-| `scripts/block_now.py` | Bloquea manualmente el proyector durante 2 horas. |
+| `scripts/unblock_day.py` | Levanta el bloqueo por minutos o por el resto del día. |
+| `scripts/block_now.py` | Bloquea manualmente el proyector por minutos o por el resto del día. |
 | `scripts/check_now.py` | Ejecuta una verificación puntual. |
 | `scripts/check_now.py --dry-run` | Solo informa, no modifica nada. |
 | `scripts/router_diagnostics.py` | Muestra clientes, MAC Authentication y reglas parentales. |
@@ -82,10 +84,16 @@ encender el PC, crea una tarea en el **Programador de tareas** que ejecute
 Ejemplos:
 
 ```powershell
-python scripts/unblock_day.py --actor "Juan Pérez" --reason "Tarea escolar"
-python scripts/block_now.py --actor "Juan Pérez" --reason "Prueba"
+python scripts/unblock_day.py --actor "Juan Pérez" --reason "Tarea escolar" --minutes 45
+python scripts/unblock_day.py --actor "Juan Pérez" --rest-of-day
+python scripts/block_now.py --actor "Juan Pérez" --reason "Prueba" --minutes 30
+python scripts/block_now.py --actor "Juan Pérez" --rest-of-day
+python scripts/block_now.py --actor "Juan Pérez" --minutes 30 --force
 python scripts/check_now.py --dry-run
 ```
+
+`block_now.py` exige que proyector y tablet estén conectados. Usa `--force`
+solo si quieres bloquear aunque falte uno de los dos.
 
 El script de desbloqueo registra en la base:
 
@@ -110,12 +118,21 @@ Cada 30 minutos:
    - Restaura el modo anterior de MAC Authentication (normalmente Deshabilitado).
    - Registra el desbloqueo automático.
    - Deja un cooldown de un intervalo (30 min) antes de poder volver a bloquear.
-4. Si el usuario pulsa **Levantar bloqueo por hoy** o ejecuta el script:
+4. Si el usuario pulsa **Bloquear proyector**:
+   - Se consulta el estado actual del router; solo se permite si ambos están
+     conectados.
+   - Se activa Deny y se agrega la MAC del proyector.
+   - Se registra el bloqueo con la duración elegida: minutos (1–1440) o hasta la
+     medianoche local.
+   - Al terminar la duración se quita la MAC y se restaura el modo anterior.
+5. Si el usuario pulsa **Levantar bloqueo** o ejecuta el script:
    - Quita la MAC del proyector de la lista Deny.
    - Restaura el modo anterior de MAC Authentication.
    - Cierra el bloqueo activo, si existe.
-   - Crea una **supresión** hasta la medianoche local.
-   - No se vuelve a bloquear automáticamente hasta el día siguiente.
+   - Crea una **supresión** por los minutos elegidos o hasta la medianoche local.
+   - La automatización se reanuda al terminar ese plazo.
+6. Si no hay bloqueo activo y se levanta el bloqueo, se registra una excepción
+   manual y se pausa la automatización por el tiempo elegido.
 
 La configuración de MAC Authentication del router es compartida entre 2.4 GHz y
 5 GHz: al aplicar Deny y agregar la MAC, el bloqueo cubre ambas bandas. Está
@@ -136,19 +153,22 @@ Tablas principales:
   y `router_state` (modo previo de MAC Authentication para restaurar).
 - `events`: auditoría de bloqueos, desbloqueos y excepciones manuales.
   Incluye `actor_name`, `actor_ip`, `actor_mac`, `user_agent` y `source`.
-- `suppressions`: días en que se levantó el bloqueo manualmente.
+- `suppressions`: periodos de desbloqueo manual (minutos o resto del día).
 - `state`: última verificación, último error, cooldown y estado interno.
 
 ## 7. Dashboard
 
 - Estado de los dispositivos y última verificación.
 - Bloqueo activo y tiempo restante.
-- Excepción activa por el resto del día.
+- Desbloqueo activo y hora en que termina.
 - Gráfico de eventos por día (14 días).
 - Gráfico de motivos de desbloqueo (30 días).
 - Ranking de personas que más desbloquean (30 días).
 - Tabla de bloqueos recientes y auditoría completa.
-- Botón **Levantar bloqueo por hoy**, con nombre y motivo.
+- Botón **Bloquear proyector** con duración en minutos o resto del día.
+- Botón **Levantar bloqueo** con duración en minutos o resto del día.
+- El diálogo de bloqueo verifica la conectividad actual y deshabilita la
+  confirmación si falta alguno de los dos dispositivos.
 
 ## 8. Seguridad y limitaciones
 
@@ -171,8 +191,9 @@ python -m unittest discover -s tests -v
 ```
 
 Cubren: bloqueo por ambos conectados, no duplicación, expiración a las 2 horas,
-cooldown, desbloqueo manual, supresión por el día, modo Allow rechazado, fallos
-del router y dry-run.
+cooldown, bloqueo manual por minutos y por el resto del día, desbloqueo temporal,
+supresión por minutos, modo Allow rechazado, fallos del router y dry-run.
+Actualmente son **20/20 pruebas OK**.
 
 Pruebas reales realizadas:
 

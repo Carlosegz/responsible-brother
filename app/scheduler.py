@@ -41,11 +41,16 @@ class Scheduler:
         while not stop.is_set():
             current = self.service.now_utc()
 
-            # Las expiraciones se revisan con frecuencia para respetar las 2 horas.
+            # Las expiraciones se revisan con frecuencia para respetar la hora de fin.
             try:
                 self.service.process_expirations(current)
             except Exception:
                 LOGGER.exception("Error procesando expiraciones de bloqueo.")
+
+            try:
+                self.service.process_parental(current)
+            except Exception:
+                LOGGER.exception("Error procesando reglas parentales.")
 
             if current >= next_check:
                 try:

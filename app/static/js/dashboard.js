@@ -3,19 +3,56 @@ const state = {
   charts: {},
   loading: false,
   lastLoadedAt: null,
+  parental: null,
+  mac: null,
+  macCandidates: null,
+  selectedMac: null,
+  ruleEditingId: null,
 };
 
 const EVENT_LABELS = {
   block: "Bloqueo",
   unblock: "Desbloqueo",
   manual_skip: "Excepción manual",
+  block_edit: "Cambio de bloqueo",
+  mac_change: "Cambio de MAC",
 };
 
 const EVENT_BADGES = {
   block: "badge--danger",
   unblock: "badge--success",
   manual_skip: "badge--warning",
+  block_edit: "badge--info",
+  mac_change: "badge--info",
 };
+
+const RULE_STATUS_LABELS = {
+  active: "Activa ahora",
+  scheduled: "Programada",
+  skipped: "Omitida hoy",
+  disabled: "Deshabilitada",
+};
+
+const RULE_STATUS_BADGES = {
+  active: "badge--success",
+  scheduled: "badge--neutral",
+  skipped: "badge--warning",
+  disabled: "badge--neutral",
+};
+
+const PARENTAL_EVENT_LABELS = {
+  created: "Regla creada",
+  updated: "Regla actualizada",
+  deleted: "Regla eliminada",
+  enabled: "Regla habilitada",
+  disabled: "Regla deshabilitada",
+  skipped: "Omitida hoy",
+  unskipped: "Reactivada hoy",
+  applied: "Aplicada",
+  released: "Liberada",
+};
+
+const DAY_LABELS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
 
 const ACTION_LABELS = {
   blocked: "Bloqueado",
@@ -23,7 +60,7 @@ const ACTION_LABELS = {
   suppressed: "Automatización pausada",
   not_both_connected: "No ambos conectados",
   dry_run_block: "Dry-run: bloquearía",
-  just_unblocked: "Bloqueo de 2 h finalizado",
+  just_unblocked: "Bloqueo programado finalizado",
   disabled: "Deshabilitado",
   error: "Error",
 };
@@ -31,7 +68,14 @@ const ACTION_LABELS = {
 const TRIGGER_LABELS = {
   auto: "Automático",
   manual: "Manual",
-  auto_expiry: "Expiración 2 h",
+  auto_expiry: "Expiración programada",
+  edited_now: "Terminado manualmente",
+  rule_updated: "Regla actualizada",
+  rule_deleted: "Regla eliminada",
+  disabled: "Deshabilitada",
+  skipped: "Omitida hoy",
+  window_end: "Fin de horario",
+  mac_change: "Cambio de MAC",
   dashboard: "Dashboard",
   script: "Script",
 };
@@ -136,6 +180,8 @@ function renderStatus(status, data) {
 
   const active = status.active_block;
   const openBlockBtn = document.getElementById("openBlockBtn");
+  const blockActions = document.getElementById("blockActions");
+  if (blockActions) blockActions.hidden = !active;
   if (active) {
     setText("activeBlock", `${active.device_name || "Proyector"} bloqueado`);
     setText("blockDetail", `Fin previsto: ${active.planned_end_at_local || "—"}`);
@@ -450,6 +496,269 @@ function renderEvents(events) {
     .join("");
 }
 
+function renderParentalChart(chart) {
+  if (typeof Chart === "undefined") return;
+  const canvas = document.getElementById("parentalChart");
+  if (!canvas) return;
+  const colors = chartColors();
+  if (state.charts.parental) state.charts.parental.destroy();
+  const datasets = (chart?.datasets || []).map((dataset, index) => ({
+    label: dataset.label,
+    data: dataset.values,
+    backgroundColor: colors.palette[index % colors.palette.length],
+    borderRadius: 5,
+    maxBarThickness: 28,
+    stack: "minutes",
+  }));
+  state.charts.parental = new Chart(canvas, {
+    type: "bar",
+    data: {
+      labels: chart?.labels || [],
+      datasets: datasets.length
+        ? datasets
+        : [{ label: "Sin datos", data: [], backgroundColor: "#e4e7ec" }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { position: "bottom", labels: { boxWidth: 10, boxHeight: 10, usePointStyle: true } },
+        tooltip: { padding: 10 },
+      },
+      scales: {
+        x: { stacked: true, grid: { display: false }, ticks: { maxRotation: 0, autoSkip: true } },
+        y: {
+          stacked: true,
+          beginAtZero: true,
+          title: { display: true, text: "minutos" },
+          grid: { color: "#f0f2f5" },
+        },
+      },
+    },
+  });
+}
+
+function renderMacChart(chart) {
+  if (typeof Chart === "undefined") return;
+  const canvas = document.getElementById("macChart");
+  if (!canvas) return;
+  if (state.charts.mac) state.charts.mac.destroy();
+  state.charts.mac = new Chart(canvas, {
+    type: "bar",
+    data: {
+      labels: chart?.labels || [],
+      datasets: [
+        {
+          label: "Cambios de MAC",
+          data: chart?.values || [],
+          backgroundColor: "#175cd3",
+          borderRadius: 5,
+          maxBarThickness: 26,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false }, tooltip: { padding: 10 } },
+      scales: {
+        x: { grid: { display: false } },
+        y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: "#f0f2f5" } },
+      },
+    },
+  });
+}
+
+function ruleDaysText(days) {
+  if (!days || !days.length) return "Sin días";
+  return days.map((day) => DAY_LABELS[Number(day)] || "?").join(", ");
+}
+
+function renderParental(data) {
+  state.parental = data || {};
+  const stats = data?.stats || {};
+  setText("parentalRulesCount", String(stats.rules_count ?? 0));
+  setText("parentalActiveCount", String(stats.active_now_count ?? 0));
+  setText("parentalSkippedCount", String(stats.skipped_today_count ?? 0));
+  const blockedNames = (stats.blocked_devices || [])
+    .map((key) => state.data?.status?.devices?.[key]?.name || key)
+    .join(", ");
+  setText("parentalBlockedDevices", blockedNames || "—");
+
+  const container = document.getElementById("parentalRules");
+  const rules = data?.rules || [];
+  if (container) {
+    if (!rules.length) {
+      container.innerHTML =
+        '<p class="empty">No hay reglas parentales. Crea la primera con “Nueva regla”.</p>';
+    } else {
+      container.innerHTML = rules
+        .map((rule) => {
+          const status = RULE_STATUS_LABELS[rule.status] || rule.status;
+          const badge = RULE_STATUS_BADGES[rule.status] || "badge--neutral";
+          const css =
+            rule.status === "active"
+              ? " rule-card--active"
+              : rule.status === "skipped"
+              ? " rule-card--skipped"
+              : "";
+          const next = rule.next_start_local
+            ? `<span>Próxima: ${escapeHtml(rule.next_start_local)}</span>`
+            : "";
+          const toggleLabel = rule.skipped_today ? "Reactivar hoy" : "Omitir hoy";
+          return `
+            <article class="rule-card${css}">
+              <div>
+                <div class="rule-card__head">
+                  <strong>${escapeHtml(rule.name)}</strong>
+                  <span class="badge ${badge} badge--table">${escapeHtml(status)}</span>
+                </div>
+                <div class="rule-card__meta">
+                  <span><strong>${escapeHtml(rule.device_name)}</strong></span>
+                  <span>${escapeHtml(ruleDaysText(rule.days))}</span>
+                  <span>${escapeHtml(rule.start_time)} – ${escapeHtml(rule.end_time)}</span>
+                  ${next}
+                </div>
+              </div>
+              <div class="rule-card__actions">
+                <button class="button button--ghost" type="button"
+                  data-rule-skip="${rule.id}" data-skip="${rule.skipped_today ? "false" : "true"}">
+                  ${toggleLabel}
+                </button>
+                <button class="button button--ghost" type="button" data-rule-edit="${rule.id}">Editar</button>
+                <button class="button button--ghost" type="button" data-rule-delete="${rule.id}">Eliminar</button>
+              </div>
+            </article>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  const body = document.getElementById("parentalEventsBody");
+  const events = data?.recent_events || [];
+  if (body) {
+    if (!events.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">Sin eventos parentales.</td></tr>';
+    } else {
+      body.innerHTML = events
+        .map((event) => {
+          const label = PARENTAL_EVENT_LABELS[event.event_type] || event.event_type;
+          const actor = event.actor_name || "—";
+          return `
+            <tr>
+              <td>${escapeHtml(fullDate(event.created_at_local))}</td>
+              <td><span class="badge badge--info badge--table">${escapeHtml(label)}</span></td>
+              <td>${escapeHtml(event.device_name || "—")}</td>
+              <td>${escapeHtml(actor)}</td>
+              <td>${escapeHtml(event.message || "")}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+  }
+  renderParentalChart(data?.chart);
+}
+
+function renderMacManagement(data) {
+  state.mac = data || {};
+  if (!data) return;
+  const stats = data.stats || {};
+  setText("macDeviceName", data.device_name || "Tablet");
+  setText("macCurrent", `MAC actual: ${data.current_mac || "—"}`);
+  setText(
+    "macConfigHint",
+    data.has_override
+      ? `Valor inicial en config.yaml: ${data.config_mac || "—"}`
+      : "Usando la MAC de config.yaml."
+  );
+  const badge = document.getElementById("macDeviceBadge");
+  if (badge) {
+    if (data.connected === true) {
+      badge.textContent = "Conectado";
+      badge.className = "badge badge--success";
+    } else if (data.connected === false) {
+      badge.textContent = "Desconectado";
+      badge.className = "badge badge--warning";
+    } else {
+      badge.textContent = "Sin datos";
+      badge.className = "badge badge--neutral";
+    }
+  }
+  setText("macChangesBadge", String(stats.total_changes ?? 0));
+  setText("macChangesTotal", `${stats.total_changes ?? 0} cambios`);
+  setText(
+    "macAverage",
+    stats.average_days === null || stats.average_days === undefined
+      ? "Promedio: —"
+      : `Promedio: ${stats.average_days} días entre cambios`
+  );
+  setText(
+    "macLastChange",
+    stats.last_change_local
+      ? `Último cambio: ${stats.last_change_local}`
+      : "Último cambio: —"
+  );
+  if (data.connected === true) {
+    setText("macDetectTitle", "Tablet conectada");
+    setText(
+      "macDetectText",
+      "La detección se usa cuando la tablet está desconectada. Si cambió su MAC, desconéctala y vuelve a buscar."
+    );
+  } else {
+    setText("macDetectTitle", "Buscar “iPad”");
+    setText(
+      "macDetectText",
+      "Consulta el mapa de red del router y muestra los equipos cuyo nombre contiene “ipad”."
+    );
+  }
+
+  const body = document.getElementById("macChangesBody");
+  const changes = data.recent_changes || [];
+  if (body) {
+    if (!changes.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">Sin cambios registrados.</td></tr>';
+    } else {
+      body.innerHTML = changes
+        .map(
+          (change) => `
+            <tr>
+              <td>${escapeHtml(fullDate(change.created_at_local))}</td>
+              <td><code>${escapeHtml(change.old_mac || "—")}</code></td>
+              <td><code>${escapeHtml(change.new_mac || "—")}</code></td>
+              <td>${escapeHtml(change.detected_name || "—")}</td>
+              <td>${escapeHtml(change.actor_name || "—")}</td>
+            </tr>
+          `
+        )
+        .join("");
+    }
+  }
+  renderMacChart(data.chart);
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.classList.toggle("is-active", tab.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("is-active", panel.id === tabId);
+  });
+  localStorage.setItem("dashboardTab", tabId);
+  // Chart.js necesita recalcular el tamaño al mostrarse de nuevo.
+  window.setTimeout(() => {
+    Object.values(state.charts).forEach((chart) => {
+      try {
+        chart.resize();
+      } catch (error) {
+        /* noop */
+      }
+    });
+  }, 30);
+}
+
 async function loadDashboard() {
   if (state.loading) return;
   state.loading = true;
@@ -475,6 +784,8 @@ async function loadDashboard() {
     renderCharts(data.charts);
     renderBlocks(data.recent_blocks || []);
     renderEvents(data.recent_events || []);
+    renderParental(data.parental);
+    renderMacManagement(data.mac_management);
   } catch (error) {
     const banner = document.getElementById("errorBanner");
     if (banner) {
@@ -735,9 +1046,670 @@ async function submitUnblock(event) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Edición del bloqueo activo                                          */
+/* ------------------------------------------------------------------ */
+function toDatetimeLocalValue(value) {
+  const match = String(value || "").match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/
+  );
+  return match ? `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}` : "";
+}
+
+function updateEditBlockModeState() {
+  const selected = document.querySelector('input[name="editBlockMode"]:checked');
+  const mode = selected ? selected.value : "minutes";
+  const minutes = document.getElementById("editBlockMinutes");
+  const datetime = document.getElementById("editBlockDateTime");
+  if (minutes) minutes.disabled = mode !== "minutes";
+  if (datetime) datetime.disabled = mode !== "datetime";
+}
+
+function openEditBlockDialog(mode = "minutes") {
+  const active = state.data?.status?.active_block;
+  if (!active) {
+    toast("No hay un bloqueo activo para editar.", "error");
+    return;
+  }
+  setActorField("editBlockActor", getSavedActor());
+  const reason = document.getElementById("editBlockReason");
+  if (reason) reason.value = "";
+  setText(
+    "editBlockCurrent",
+    `Fin actual: ${active.planned_end_at_local || "—"} · ${formatRemaining(
+      active.remaining_seconds
+    )}.`
+  );
+  const radio = document.querySelector(
+    `input[name="editBlockMode"][value="${mode}"]`
+  );
+  if (radio) radio.checked = true;
+  const datetime = document.getElementById("editBlockDateTime");
+  if (datetime) datetime.value = toDatetimeLocalValue(active.planned_end_at_local);
+  updateEditBlockModeState();
+  setDialogOpen("editBlockDialog", true);
+  window.setTimeout(() => document.getElementById("editBlockActor")?.focus(), 60);
+}
+
+function closeEditBlockDialog() {
+  setDialogOpen("editBlockDialog", false);
+}
+
+async function submitEditBlock(event) {
+  event.preventDefault();
+  const active = state.data?.status?.active_block;
+  if (!active) {
+    toast("No hay un bloqueo activo para editar.", "error");
+    closeEditBlockDialog();
+    return;
+  }
+  const actor = (document.getElementById("editBlockActor")?.value || "").trim();
+  const reason = (document.getElementById("editBlockReason")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para auditar el cambio.", "error");
+    return;
+  }
+  const selected = document.querySelector('input[name="editBlockMode"]:checked');
+  const mode = selected ? selected.value : "minutes";
+  const payload = { actor, reason: reason || null, mode };
+  if (mode === "minutes") {
+    const minutes = Number(document.getElementById("editBlockMinutes")?.value);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) {
+      toast("Los minutos deben ser un entero entre 1 y 10080.", "error");
+      return;
+    }
+    payload.minutes = minutes;
+  } else if (mode === "datetime") {
+    const raw = document.getElementById("editBlockDateTime")?.value || "";
+    if (!raw) {
+      toast("Debes elegir la fecha y hora de desbloqueo.", "error");
+      return;
+    }
+    payload.end_at_local = raw;
+  }
+  const confirmation =
+    mode === "now"
+      ? "Se terminará el bloqueo ahora y se aplicará el cooldown normal. ¿Continuar?"
+      : "Se cambiará la hora de fin del bloqueo. ¿Continuar?";
+  if (!window.confirm(confirmation)) return;
+
+  const button = document.getElementById("confirmEditBlockBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Aplicando…";
+  }
+  try {
+    const response = await fetch(`/api/block/${active.id}/edit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    localStorage.setItem("actorName", actor);
+    closeEditBlockDialog();
+    toast(data.message || "Bloqueo actualizado.", "success");
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo actualizar el bloqueo: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Aplicar cambio";
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reglas parentales                                                   */
+/* ------------------------------------------------------------------ */
+function getSectionActor(preferredId = "parentalActor") {
+  const value = (document.getElementById(preferredId)?.value || "").trim();
+  if (value) return value;
+  const saved = getSavedActor();
+  return saved;
+}
+
+function syncActorInputs() {
+  const saved = getSavedActor();
+  ["parentalActor", "macActor", "ruleActor"].forEach((id) => {
+    const field = document.getElementById(id);
+    if (field && !field.value) field.value = saved;
+  });
+}
+
+function rememberSectionActor(id) {
+  const value = (document.getElementById(id)?.value || "").trim();
+  if (!value) return;
+  localStorage.setItem("actorName", value);
+  ["parentalActor", "macActor", "ruleActor"].forEach((otherId) => {
+    const field = document.getElementById(otherId);
+    if (field && !field.value) field.value = value;
+  });
+}
+
+function parseTimeInput(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  if (raw === "24:00") return 1440;
+  const match = raw.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+function minuteToTime(value, allow24 = false) {
+  const minute = Math.max(0, Math.min(allow24 ? 1440 : 1439, Number(value) || 0));
+  if (allow24 && minute >= 1440) return "24:00";
+  return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(
+    minute % 60
+  ).padStart(2, "0")}`;
+}
+
+function updateRuleRangeHint() {
+  const start = parseTimeInput(document.getElementById("ruleStartTime")?.value);
+  const end = parseTimeInput(document.getElementById("ruleEndTime")?.value);
+  const hint = document.getElementById("ruleRangeHint");
+  if (!hint) return;
+  if (start === null || end === null) {
+    hint.textContent = "Escribe una hora válida, por ejemplo 22:00.";
+    return;
+  }
+  if (start === end) {
+    hint.textContent = "El inicio y el fin no pueden ser iguales.";
+    return;
+  }
+  if (start < end) {
+    hint.textContent = `La regla se aplica de ${minuteToTime(start)} a ${minuteToTime(
+      end,
+      true
+    )}.`;
+  } else {
+    hint.textContent = `La regla cruza medianoche: de ${minuteToTime(
+      start
+    )} a ${minuteToTime(end, true)} del día siguiente.`;
+  }
+}
+
+function setRuleRange(start, end) {
+  const startRange = document.getElementById("ruleStartRange");
+  const endRange = document.getElementById("ruleEndRange");
+  const startInput = document.getElementById("ruleStartTime");
+  const endInput = document.getElementById("ruleEndTime");
+  if (startRange) startRange.value = String(start);
+  if (endRange) endRange.value = String(end);
+  if (startInput) startInput.value = minuteToTime(start);
+  if (endInput) endInput.value = minuteToTime(end, true);
+  updateRuleRangeHint();
+}
+
+function openRuleDialog(ruleId = null) {
+  state.ruleEditingId = ruleId;
+  const rule = (state.parental?.rules || []).find(
+    (item) => Number(item.id) === Number(ruleId)
+  );
+  setText("ruleDialogTitle", rule ? "Editar regla" : "Nueva regla");
+  const idField = document.getElementById("ruleId");
+  if (idField) idField.value = rule ? String(rule.id) : "";
+  const name = document.getElementById("ruleName");
+  if (name) name.value = rule ? rule.name : "";
+  const device = document.getElementById("ruleDevice");
+  if (device) {
+    const hasTablet = Array.from(device.options).some(
+      (option) => option.value === "tablet"
+    );
+    device.value = rule
+      ? rule.device_key
+      : hasTablet
+      ? "tablet"
+      : device.options[0]?.value || "";
+  }
+  const enabled = document.getElementById("ruleEnabled");
+  if (enabled) enabled.checked = rule ? Boolean(rule.enabled) : true;
+  document.querySelectorAll('input[name="ruleDay"]').forEach((input) => {
+    input.checked = rule ? (rule.days || []).includes(Number(input.value)) : false;
+  });
+  setRuleRange(
+    rule ? Number(rule.start_minute) : 1320,
+    rule ? Number(rule.end_minute) : 1380
+  );
+  const actor = document.getElementById("ruleActor");
+  if (actor) actor.value = getSectionActor();
+  setDialogOpen("ruleDialog", true);
+  window.setTimeout(() => document.getElementById("ruleName")?.focus(), 60);
+}
+
+function closeRuleDialog() {
+  setDialogOpen("ruleDialog", false);
+}
+
+async function submitRule(event) {
+  event.preventDefault();
+  const actor = (document.getElementById("ruleActor")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para auditar la regla.", "error");
+    return;
+  }
+  const name = (document.getElementById("ruleName")?.value || "").trim();
+  if (!name) {
+    toast("El nombre de la regla no puede estar vacío.", "error");
+    return;
+  }
+  const deviceKey = document.getElementById("ruleDevice")?.value || "";
+  const days = Array.from(
+    document.querySelectorAll('input[name="ruleDay"]:checked')
+  ).map((input) => Number(input.value));
+  if (!days.length) {
+    toast("Selecciona al menos un día.", "error");
+    return;
+  }
+  const start = parseTimeInput(document.getElementById("ruleStartTime")?.value);
+  const end = parseTimeInput(document.getElementById("ruleEndTime")?.value);
+  if (start === null || end === null) {
+    toast("Las horas deben tener formato HH:MM; para medianoche usa 24:00.", "error");
+    return;
+  }
+  if (start === end) {
+    toast("La hora de inicio y fin no pueden ser iguales.", "error");
+    return;
+  }
+  const payload = {
+    actor,
+    device_key: deviceKey,
+    name,
+    days,
+    start_minute: start,
+    end_minute: end,
+    enabled: Boolean(document.getElementById("ruleEnabled")?.checked),
+  };
+  const button = document.getElementById("saveRuleBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Guardando…";
+  }
+  try {
+    const editing = state.ruleEditingId;
+    const response = await fetch(
+      editing ? `/api/parental/rules/${editing}` : "/api/parental/rules",
+      {
+        method: editing ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    rememberSectionActor("ruleActor");
+    closeRuleDialog();
+    if (data.rule?.sync_error) {
+      toast(`Regla guardada, pero el router falló: ${data.rule.sync_error}`, "error");
+    } else {
+      toast(editing ? "Regla actualizada." : "Regla creada.", "success");
+    }
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo guardar la regla: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Guardar regla";
+    }
+  }
+}
+
+async function toggleRuleSkip(ruleId, skip) {
+  const actor = getSectionActor();
+  if (!actor) {
+    toast("Escribe tu nombre en el panel parental antes de cambiar una regla.", "error");
+    return;
+  }
+  try {
+    const response = await fetch(`/api/parental/rules/${ruleId}/skip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ actor, skip }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    rememberSectionActor("parentalActor");
+    if (data.rule?.sync_error) {
+      toast(`Regla guardada, pero el router falló: ${data.rule.sync_error}`, "error");
+    } else {
+      toast(skip ? "Regla omitida por hoy." : "Regla reactivada por hoy.", "success");
+    }
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo actualizar la regla: ${error.message}`, "error");
+  }
+}
+
+async function deleteRule(ruleId) {
+  const actor = getSectionActor();
+  if (!actor) {
+    toast("Escribe tu nombre en el panel parental antes de eliminar una regla.", "error");
+    return;
+  }
+  if (!window.confirm("¿Eliminar esta regla parental? Esta acción no se puede deshacer.")) {
+    return;
+  }
+  try {
+    const response = await fetch(`/api/parental/rules/${ruleId}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ actor }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    rememberSectionActor("parentalActor");
+    if (data.sync_error) {
+      toast(`Regla eliminada, pero el router falló: ${data.sync_error}`, "error");
+    } else {
+      toast("Regla eliminada.", "success");
+    }
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo eliminar la regla: ${error.message}`, "error");
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Detección y cambio de MAC                                           */
+/* ------------------------------------------------------------------ */
+function renderMacCandidates(data) {
+  const container = document.getElementById("macCandidates");
+  const hint = document.getElementById("macCandidatesHint");
+  const apply = document.getElementById("applyMacBtn");
+  state.macCandidates = data || null;
+  state.selectedMac = null;
+  if (apply) apply.disabled = true;
+  if (!container) return;
+
+  if (!data) {
+    container.innerHTML = '<p class="empty">Sin búsqueda realizada.</p>';
+    if (hint) hint.textContent = "Pulsa “Buscar iPad por nombre” para consultar el mapa de red del router.";
+    return;
+  }
+  if (data.connected) {
+    container.innerHTML =
+      '<p class="empty">La tablet está conectada con su MAC actual. Desconéctala para buscar una MAC nueva.</p>';
+    if (hint) hint.textContent = "La tablet aparece conectada; no se consultó el mapa de red.";
+    return;
+  }
+
+  const candidates = data.candidates || [];
+  const others = (data.devices || []).filter(
+    (device) =>
+      !device.is_current &&
+      !candidates.some((candidate) => candidate.mac === device.mac)
+  );
+  const parts = [];
+  if (candidates.length) {
+    parts.push(
+      candidates
+        .map(
+          (candidate) => `
+            <label class="candidate">
+              <input type="radio" name="macCandidate" value="${escapeHtml(candidate.mac)}"
+                data-name="${escapeHtml(candidate.name)}" data-ip="${escapeHtml(candidate.ip || "")}">
+              <span class="candidate__body">
+                <strong>${escapeHtml(candidate.name)}</strong>
+                <small>${escapeHtml(candidate.ip || "Sin IP")} · coincide con “iPad”</small>
+              </span>
+              <code class="candidate__mac">${escapeHtml(candidate.mac)}</code>
+            </label>
+          `
+        )
+        .join("")
+    );
+  } else {
+    parts.push(
+      '<p class="empty">No se encontró ningún dispositivo cuyo nombre contenga “ipad”.</p>'
+    );
+  }
+  if (others.length) {
+    parts.push(`
+      <details class="candidate-others">
+        <summary>Ver otros dispositivos detectados (${others.length})</summary>
+        <div class="candidate-list">
+          ${others
+            .map(
+              (device) => `
+                <label class="candidate">
+                  <input type="radio" name="macCandidate" value="${escapeHtml(device.mac)}"
+                    data-name="${escapeHtml(device.name)}" data-ip="${escapeHtml(device.ip || "")}">
+                  <span class="candidate__body">
+                    <strong>${escapeHtml(device.name)}</strong>
+                    <small>${escapeHtml(device.ip || "Sin IP")}</small>
+                  </span>
+                  <code class="candidate__mac">${escapeHtml(device.mac)}</code>
+                </label>
+              `
+            )
+            .join("")}
+        </div>
+      </details>
+    `);
+  }
+  container.innerHTML = parts.join("");
+  if (hint) {
+    hint.textContent = candidates.length
+      ? `Se encontraron ${candidates.length} candidato(s) con “iPad” en el nombre. Selecciona uno y confirma.`
+      : "No hubo coincidencias por nombre. Puedes abrir “Otros dispositivos” si reconoces la tablet.";
+  }
+}
+
+async function findMacCandidates() {
+  const actor = (document.getElementById("macActor")?.value || "").trim();
+  if (actor) rememberSectionActor("macActor");
+  const button = document.getElementById("findMacBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Buscando…";
+  }
+  try {
+    const response = await fetch("/api/devices/tablet/mac-candidates", {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    renderMacCandidates(data);
+    toast(
+      data.connected
+        ? "La tablet está conectada; desconéctala para buscar otra MAC."
+        : "Búsqueda completada.",
+      data.connected ? "error" : "success"
+    );
+  } catch (error) {
+    toast(`No se pudo buscar la MAC: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Buscar iPad por nombre";
+    }
+  }
+}
+
+async function applySelectedMac() {
+  const selected = document.querySelector('input[name="macCandidate"]:checked');
+  if (!selected) {
+    toast("Selecciona un candidato de la lista.", "error");
+    return;
+  }
+  const actor = (document.getElementById("macActor")?.value || "").trim();
+  if (!actor) {
+    toast("Escribe tu nombre para confirmar el cambio de MAC.", "error");
+    return;
+  }
+  const current = state.mac?.current_mac || "—";
+  const chosen = selected.value;
+  if (!window.confirm(`¿Actualizar la MAC de la tablet de ${current} a ${chosen}?`)) {
+    return;
+  }
+  const button = document.getElementById("applyMacBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Actualizando…";
+  }
+  try {
+    const response = await fetch("/api/devices/tablet/mac", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        actor,
+        mac: chosen,
+        detected_name: selected.dataset.name || null,
+        detected_ip: selected.dataset.ip || null,
+        reason: "Detección manual por nombre iPad",
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    rememberSectionActor("macActor");
+    toast(data.message || "MAC actualizada.", "success");
+    state.macCandidates = null;
+    state.selectedMac = null;
+    renderMacCandidates(null);
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo actualizar la MAC: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = !document.querySelector('input[name="macCandidate"]:checked');
+      button.textContent = "Confirmar nueva MAC";
+    }
+  }
+}
+
 function setup() {
   const refreshBtn = document.getElementById("refreshBtn");
   if (refreshBtn) refreshBtn.addEventListener("click", loadDashboard);
+
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.addEventListener("click", () => switchTab(tab.dataset.tab));
+  });
+  const savedTab = localStorage.getItem("dashboardTab");
+  if (savedTab && document.getElementById(savedTab)) switchTab(savedTab);
+
+  syncActorInputs();
+  document.getElementById("parentalActor")?.addEventListener("change", () => {
+    rememberSectionActor("parentalActor");
+  });
+  document.getElementById("macActor")?.addEventListener("change", () => {
+    rememberSectionActor("macActor");
+  });
+  document.getElementById("ruleActor")?.addEventListener("change", () => {
+    rememberSectionActor("ruleActor");
+  });
+
+  document
+    .getElementById("openShortenBlockBtn")
+    ?.addEventListener("click", () => openEditBlockDialog("minutes"));
+  document
+    .getElementById("openScheduleBlockBtn")
+    ?.addEventListener("click", () => openEditBlockDialog("datetime"));
+  document
+    .getElementById("closeEditBlockDialogBtn")
+    ?.addEventListener("click", closeEditBlockDialog);
+  document
+    .getElementById("cancelEditBlockBtn")
+    ?.addEventListener("click", closeEditBlockDialog);
+  document
+    .getElementById("editBlockForm")
+    ?.addEventListener("submit", submitEditBlock);
+  document
+    .querySelectorAll('input[name="editBlockMode"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", updateEditBlockModeState);
+    });
+  document.getElementById("editBlockMinutes")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="editBlockMode"][value="minutes"]');
+    if (radio) radio.checked = true;
+    updateEditBlockModeState();
+  });
+  document.getElementById("editBlockDateTime")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="editBlockMode"][value="datetime"]');
+    if (radio) radio.checked = true;
+    updateEditBlockModeState();
+  });
+  updateEditBlockModeState();
+
+  document
+    .getElementById("newRuleBtn")
+    ?.addEventListener("click", () => openRuleDialog(null));
+  document
+    .getElementById("closeRuleDialogBtn")
+    ?.addEventListener("click", closeRuleDialog);
+  document
+    .getElementById("cancelRuleBtn")
+    ?.addEventListener("click", closeRuleDialog);
+  document.getElementById("ruleForm")?.addEventListener("submit", submitRule);
+  document.getElementById("ruleStartRange")?.addEventListener("input", (event) => {
+    const value = Number(event.target.value);
+    const input = document.getElementById("ruleStartTime");
+    if (input) input.value = minuteToTime(value);
+    updateRuleRangeHint();
+  });
+  document.getElementById("ruleEndRange")?.addEventListener("input", (event) => {
+    const value = Number(event.target.value);
+    const input = document.getElementById("ruleEndTime");
+    if (input) input.value = minuteToTime(value, true);
+    updateRuleRangeHint();
+  });
+  document.getElementById("ruleStartTime")?.addEventListener("input", (event) => {
+    const value = parseTimeInput(event.target.value);
+    if (value !== null) {
+      const range = document.getElementById("ruleStartRange");
+      if (range) range.value = String(value);
+    }
+    updateRuleRangeHint();
+  });
+  document.getElementById("ruleEndTime")?.addEventListener("input", (event) => {
+    const value = parseTimeInput(event.target.value);
+    if (value !== null) {
+      const range = document.getElementById("ruleEndRange");
+      if (range) range.value = String(value);
+    }
+    updateRuleRangeHint();
+  });
+  document.getElementById("parentalRules")?.addEventListener("click", (event) => {
+    const edit = event.target.closest("[data-rule-edit]");
+    if (edit) {
+      openRuleDialog(Number(edit.dataset.ruleEdit));
+      return;
+    }
+    const remove = event.target.closest("[data-rule-delete]");
+    if (remove) {
+      deleteRule(Number(remove.dataset.ruleDelete));
+      return;
+    }
+    const skip = event.target.closest("[data-rule-skip]");
+    if (skip) {
+      toggleRuleSkip(Number(skip.dataset.ruleSkip), skip.dataset.skip === "true");
+    }
+  });
+  document.getElementById("findMacBtn")?.addEventListener("click", findMacCandidates);
+  document.getElementById("macCandidates")?.addEventListener("change", (event) => {
+    if (event.target.name === "macCandidate") {
+      const button = document.getElementById("applyMacBtn");
+      if (button) button.disabled = false;
+    }
+  });
+  document.getElementById("applyMacBtn")?.addEventListener("click", applySelectedMac);
 
   const openBlockBtn = document.getElementById("openBlockBtn");
   if (openBlockBtn) openBlockBtn.addEventListener("click", openBlockDialog);

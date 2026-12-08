@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
 import re
 import threading
@@ -47,6 +48,13 @@ class ParentalRule:
     days: tuple[str, ...]
     start: str
     stop: str
+
+
+@dataclass(frozen=True)
+class NetworkDevice:
+    name: str
+    ip: str | None
+    mac: str
 
 
 class RouterClient:
@@ -465,6 +473,36 @@ class RouterClient:
 
     def connected_macs(self) -> set[str]:
         return {client.mac for client in self.get_clients() if client.associated}
+
+    def get_network_devices(self) -> list[NetworkDevice]:
+        """Devuelve los equipos del mapa de red con su nombre, IP y MAC.
+
+        El mapa incluye el nombre configurado en el router (por ejemplo
+        ``iPad-de-...``) o la IP cuando el equipo no reporta nombre.
+        """
+        response = self._request(
+            "GET",
+            "/cgi-bin/network_map_draw.cgi",
+            referer="/cgi-bin/network_map.cgi",
+        )
+        found: dict[str, NetworkDevice] = {}
+        for raw_name, raw_ip, raw_mac in re.findall(
+            r"showElement\('([^']*)',\s*\d+,\s*'([^']*)',\s*'"
+            r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})',\s*\d+\)",
+            response.text,
+            re.I,
+        ):
+            try:
+                mac = normalize_mac(raw_mac)
+            except ValueError:
+                continue
+            name = html.unescape(raw_name).strip()
+            ip = html.unescape(raw_ip).strip() or None
+            device = NetworkDevice(name=name or (ip or mac), ip=ip, mac=mac)
+            current = found.get(mac)
+            if current is None or (current.name == current.ip and device.name != device.ip):
+                found[mac] = device
+        return sorted(found.values(), key=lambda item: item.name.lower())
 
     # ------------------------------------------------------------------
     # Reglas de control parental

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -65,6 +66,85 @@ CREATE TABLE IF NOT EXISTS state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS device_macs (
+    device_key TEXT PRIMARY KEY,
+    mac TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    source TEXT,
+    actor_name TEXT,
+    actor_ip TEXT,
+    actor_mac TEXT,
+    user_agent TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mac_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_key TEXT NOT NULL,
+    old_mac TEXT,
+    new_mac TEXT NOT NULL,
+    detected_name TEXT,
+    detected_ip TEXT,
+    source TEXT,
+    actor_name TEXT,
+    actor_ip TEXT,
+    actor_mac TEXT,
+    user_agent TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS parental_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    days TEXT NOT NULL,
+    start_minute INTEGER NOT NULL,
+    end_minute INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS parental_skips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id INTEGER NOT NULL,
+    skip_date TEXT NOT NULL,
+    reason TEXT,
+    actor_name TEXT,
+    actor_ip TEXT,
+    actor_mac TEXT,
+    user_agent TEXT,
+    source TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(rule_id, skip_date),
+    FOREIGN KEY (rule_id) REFERENCES parental_rules(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS parental_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id INTEGER NOT NULL,
+    device_key TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    end_reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS parental_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id INTEGER,
+    device_key TEXT,
+    event_type TEXT NOT NULL,
+    actor_name TEXT,
+    actor_ip TEXT,
+    actor_mac TEXT,
+    user_agent TEXT,
+    source TEXT,
+    message TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_blocks_active
     ON blocks (ended_at, planned_end_at);
 CREATE INDEX IF NOT EXISTS idx_events_created
@@ -73,16 +153,30 @@ CREATE INDEX IF NOT EXISTS idx_events_type
     ON events (event_type, created_at);
 CREATE INDEX IF NOT EXISTS idx_suppressions_until
     ON suppressions (suppress_until);
+CREATE INDEX IF NOT EXISTS idx_mac_changes_device
+    ON mac_changes (device_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_parental_rules_device
+    ON parental_rules (device_key, enabled);
+CREATE INDEX IF NOT EXISTS idx_parental_skips_date
+    ON parental_skips (skip_date);
+CREATE INDEX IF NOT EXISTS idx_parental_sessions_time
+    ON parental_sessions (started_at, ended_at);
+CREATE INDEX IF NOT EXISTS idx_parental_events_created
+    ON parental_events (created_at);
 """
 
 
 class Database:
     def __init__(self, path: str | Path):
+        self._memory = str(path) == ":memory:"
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
-            self.path, timeout=30.0, check_same_thread=False
+            ":memory:" if self._memory else self.path,
+            timeout=30.0,
+            check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -116,6 +210,48 @@ class Database:
             }
             if "router_state" not in columns:
                 connection.execute("ALTER TABLE blocks ADD COLUMN router_state TEXT")
+
+            # Las sesiones parentales son historial: no deben desaparecer al
+            # borrar una regla. Versiones anteriores tenían ON DELETE CASCADE.
+            session_fks = connection.execute(
+                "PRAGMA foreign_key_list(parental_sessions)"
+            ).fetchall()
+            if any(row["table"] == "parental_rules" for row in session_fks):
+                connection.execute(
+                    "ALTER TABLE parental_sessions RENAME TO parental_sessions_old"
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE parental_sessions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        rule_id INTEGER NOT NULL,
+                        device_key TEXT NOT NULL,
+                        mac TEXT NOT NULL,
+                        started_at TEXT NOT NULL,
+                        ended_at TEXT,
+                        end_reason TEXT,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO parental_sessions (
+                        id, rule_id, device_key, mac, started_at,
+                        ended_at, end_reason, created_at
+                    )
+                    SELECT id, rule_id, device_key, mac, started_at,
+                           ended_at, end_reason, created_at
+                    FROM parental_sessions_old
+                    """
+                )
+                connection.execute("DROP TABLE parental_sessions_old")
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_parental_sessions_time
+                    ON parental_sessions (started_at, ended_at)
+                    """
+                )
 
     # ------------------------------------------------------------------
     # Bloques
@@ -168,12 +304,75 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_active_blocks(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM blocks
+                WHERE ended_at IS NULL
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def get_block(self, block_id: int) -> Optional[dict[str, Any]]:
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT * FROM blocks WHERE id = ?", (block_id,)
             ).fetchone()
             return dict(row) if row else None
+
+    def update_block_planned_end(
+        self,
+        block_id: int,
+        *,
+        planned_end_at: datetime,
+        details: str | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE blocks
+                SET planned_end_at = ?,
+                    details = CASE
+                        WHEN ? IS NULL THEN details
+                        WHEN details IS NULL OR details = '' THEN ?
+                        ELSE details || ' | ' || ?
+                    END
+                WHERE id = ? AND ended_at IS NULL
+                """,
+                (
+                    to_iso(planned_end_at),
+                    details,
+                    details,
+                    details,
+                    block_id,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def update_block_mac(
+        self,
+        block_id: int,
+        *,
+        mac: str,
+        details: str | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE blocks
+                SET mac = ?,
+                    details = CASE
+                        WHEN ? IS NULL THEN details
+                        WHEN details IS NULL OR details = '' THEN ?
+                        ELSE details || ' | ' || ?
+                    END
+                WHERE id = ? AND ended_at IS NULL
+                """,
+                (mac, details, details, details, block_id),
+            )
+            return cursor.rowcount > 0
 
     def end_block(
         self,
@@ -318,6 +517,434 @@ class Database:
                 (moment,),
             ).fetchone()
             return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # MAC vigente por dispositivo e historial de cambios
+    # ------------------------------------------------------------------
+    def get_device_mac(self, device_key: str) -> Optional[dict[str, Any]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM device_macs WHERE device_key = ?", (device_key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_device_macs(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM device_macs ORDER BY device_key ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def record_mac_change(
+        self,
+        *,
+        device_key: str,
+        old_mac: str | None,
+        new_mac: str,
+        detected_name: str | None,
+        detected_ip: str | None,
+        source: str | None,
+        actor_name: str | None,
+        actor_ip: str | None,
+        actor_mac: str | None,
+        user_agent: str | None,
+        reason: str | None,
+        created_at: datetime | None = None,
+    ) -> int:
+        moment = to_iso(created_at or utc_now())
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO device_macs (
+                    device_key, mac, updated_at, source,
+                    actor_name, actor_ip, actor_mac, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_key) DO UPDATE SET
+                    mac = excluded.mac,
+                    updated_at = excluded.updated_at,
+                    source = excluded.source,
+                    actor_name = excluded.actor_name,
+                    actor_ip = excluded.actor_ip,
+                    actor_mac = excluded.actor_mac,
+                    user_agent = excluded.user_agent
+                """,
+                (
+                    device_key,
+                    new_mac,
+                    moment,
+                    source,
+                    actor_name,
+                    actor_ip,
+                    actor_mac,
+                    user_agent,
+                ),
+            )
+            cursor = connection.execute(
+                """
+                INSERT INTO mac_changes (
+                    device_key, old_mac, new_mac, detected_name, detected_ip,
+                    source, actor_name, actor_ip, actor_mac, user_agent,
+                    reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_key,
+                    old_mac,
+                    new_mac,
+                    detected_name,
+                    detected_ip,
+                    source,
+                    actor_name,
+                    actor_ip,
+                    actor_mac,
+                    user_agent,
+                    reason,
+                    moment,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def recent_mac_changes(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM mac_changes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def all_mac_changes(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM mac_changes ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Control parental de la aplicación
+    # ------------------------------------------------------------------
+    def create_parental_rule(
+        self,
+        *,
+        device_key: str,
+        name: str,
+        days: list[int],
+        start_minute: int,
+        end_minute: int,
+        enabled: bool = True,
+        created_at: datetime | None = None,
+    ) -> int:
+        moment = to_iso(created_at or utc_now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO parental_rules (
+                    device_key, name, days, start_minute, end_minute,
+                    enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_key,
+                    name,
+                    json.dumps(days),
+                    int(start_minute),
+                    int(end_minute),
+                    1 if enabled else 0,
+                    moment,
+                    moment,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def update_parental_rule(
+        self,
+        rule_id: int,
+        *,
+        device_key: str,
+        name: str,
+        days: list[int],
+        start_minute: int,
+        end_minute: int,
+        enabled: bool,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE parental_rules
+                SET device_key = ?, name = ?, days = ?,
+                    start_minute = ?, end_minute = ?, enabled = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    device_key,
+                    name,
+                    json.dumps(days),
+                    int(start_minute),
+                    int(end_minute),
+                    1 if enabled else 0,
+                    to_iso(updated_at or utc_now()),
+                    rule_id,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def set_parental_rule_enabled(
+        self,
+        rule_id: int,
+        enabled: bool,
+        *,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE parental_rules
+                SET enabled = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (1 if enabled else 0, to_iso(updated_at or utc_now()), rule_id),
+            )
+            return cursor.rowcount > 0
+
+    def delete_parental_rule(self, rule_id: int) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM parental_rules WHERE id = ?", (rule_id,)
+            )
+            return cursor.rowcount > 0
+
+    def get_parental_rule(self, rule_id: int) -> Optional[dict[str, Any]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM parental_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_parental_rules(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM parental_rules ORDER BY id ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def set_parental_skip(
+        self,
+        rule_id: int,
+        skip_date: str,
+        *,
+        reason: str | None,
+        actor_name: str | None,
+        actor_ip: str | None,
+        actor_mac: str | None,
+        user_agent: str | None,
+        source: str | None,
+        created_at: datetime | None = None,
+    ) -> int:
+        moment = to_iso(created_at or utc_now())
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO parental_skips (
+                    rule_id, skip_date, reason, actor_name, actor_ip,
+                    actor_mac, user_agent, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_id, skip_date) DO UPDATE SET
+                    reason = excluded.reason,
+                    actor_name = excluded.actor_name,
+                    actor_ip = excluded.actor_ip,
+                    actor_mac = excluded.actor_mac,
+                    user_agent = excluded.user_agent,
+                    source = excluded.source,
+                    created_at = excluded.created_at
+                """,
+                (
+                    rule_id,
+                    skip_date,
+                    reason,
+                    actor_name,
+                    actor_ip,
+                    actor_mac,
+                    user_agent,
+                    source,
+                    moment,
+                ),
+            )
+            row = connection.execute(
+                "SELECT id FROM parental_skips WHERE rule_id = ? AND skip_date = ?",
+                (rule_id, skip_date),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def remove_parental_skip(self, rule_id: int, skip_date: str) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM parental_skips WHERE rule_id = ? AND skip_date = ?",
+                (rule_id, skip_date),
+            )
+            return cursor.rowcount > 0
+
+    def get_parental_skips(self, skip_date: str) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM parental_skips WHERE skip_date = ? ORDER BY id ASC",
+                (skip_date,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def is_parental_rule_skipped(self, rule_id: int, skip_date: str) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM parental_skips WHERE rule_id = ? AND skip_date = ?",
+                (rule_id, skip_date),
+            ).fetchone()
+            return row is not None
+
+    def open_parental_session(
+        self,
+        *,
+        rule_id: int,
+        device_key: str,
+        mac: str,
+        started_at: datetime | None = None,
+        created_at: datetime | None = None,
+    ) -> int:
+        moment = to_iso(started_at or utc_now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO parental_sessions (
+                    rule_id, device_key, mac, started_at, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (rule_id, device_key, mac, moment, to_iso(created_at or utc_now())),
+            )
+            return int(cursor.lastrowid)
+
+    def close_parental_session(
+        self,
+        session_id: int,
+        *,
+        ended_at: datetime | None = None,
+        end_reason: str = "window_end",
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE parental_sessions
+                SET ended_at = ?, end_reason = ?
+                WHERE id = ? AND ended_at IS NULL
+                """,
+                (to_iso(ended_at or utc_now()), end_reason, session_id),
+            )
+            return cursor.rowcount > 0
+
+    def close_open_parental_sessions(
+        self,
+        *,
+        rule_id: int | None = None,
+        ended_at: datetime | None = None,
+        end_reason: str = "window_end",
+    ) -> int:
+        moment = to_iso(ended_at or utc_now())
+        with self._connection() as connection:
+            if rule_id is None:
+                cursor = connection.execute(
+                    """
+                    UPDATE parental_sessions
+                    SET ended_at = ?, end_reason = ?
+                    WHERE ended_at IS NULL
+                    """,
+                    (moment, end_reason),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE parental_sessions
+                    SET ended_at = ?, end_reason = ?
+                    WHERE ended_at IS NULL AND rule_id = ?
+                    """,
+                    (moment, end_reason, rule_id),
+                )
+            return cursor.rowcount
+
+    def get_open_parental_sessions(
+        self, rule_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            if rule_id is None:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM parental_sessions
+                    WHERE ended_at IS NULL
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM parental_sessions
+                    WHERE ended_at IS NULL AND rule_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (rule_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def parental_sessions_since(self, start: datetime) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM parental_sessions
+                WHERE ended_at IS NULL OR ended_at >= ? OR started_at >= ?
+                ORDER BY started_at ASC, id ASC
+                """,
+                (to_iso(start), to_iso(start)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def add_parental_event(
+        self,
+        *,
+        event_type: str,
+        rule_id: int | None = None,
+        device_key: str | None = None,
+        actor_name: str | None = None,
+        actor_ip: str | None = None,
+        actor_mac: str | None = None,
+        user_agent: str | None = None,
+        source: str | None = None,
+        message: str | None = None,
+        created_at: datetime | None = None,
+    ) -> int:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO parental_events (
+                    rule_id, device_key, event_type, actor_name, actor_ip,
+                    actor_mac, user_agent, source, message, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule_id,
+                    device_key,
+                    event_type,
+                    actor_name,
+                    actor_ip,
+                    actor_mac,
+                    user_agent,
+                    source,
+                    message,
+                    to_iso(created_at or utc_now()),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def recent_parental_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM parental_events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Estado clave/valor

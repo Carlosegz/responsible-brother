@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Auditoría de bloqueo MAC</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=2">
+  <title>Control de pantallas y red</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=4">
   <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=2"></script>
+  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=4"></script>
 </head>
 <body>
   <header class="topbar">
@@ -16,7 +16,7 @@
         <div class="brand__mark" aria-hidden="true">◉</div>
         <div>
           <h1>Control de pantallas</h1>
-          <p>Auditoría y bloqueo automático del proyector</p>
+          <p>Bloqueo, control parental y gestión de dispositivos</p>
         </div>
       </div>
       <div class="topbar__actions">
@@ -39,11 +39,10 @@
     <section class="hero">
       <div>
         <p class="eyebrow">Panel local</p>
-        <h2>Estado del control automático</h2>
+        <h2>Estado del control</h2>
         <p class="hero__text">
-          Si el proyector y la tablet están conectados al mismo tiempo, la automatización
-          bloquea el proyector. También puedes bloquear o desbloquear manualmente por
-          minutos o por el resto del día.
+          Bloqueo automático del proyector, reglas parentales por dispositivo y
+          detección manual de la nueva MAC de la tablet. Todo con auditoría local.
         </p>
       </div>
       <div class="hero__stats">
@@ -58,6 +57,13 @@
       </div>
     </section>
 
+    <nav class="tabs" aria-label="Secciones del panel">
+      <button type="button" class="tab is-active" data-tab="tab-resumen">Resumen</button>
+      <button type="button" class="tab" data-tab="tab-parental">Control parental</button>
+      <button type="button" class="tab" data-tab="tab-tablet">Tablet / MAC</button>
+    </nav>
+
+    <div class="tab-panel is-active" id="tab-resumen">
     <section class="grid grid--status" aria-label="Resumen">
       <article class="card card--status">
         <div class="card__head">
@@ -77,6 +83,10 @@
         <p class="card__value" id="activeBlock">Sin bloqueo</p>
         <p class="muted" id="blockDetail">No hay ningún bloqueo de MAC activo.</p>
         <p class="tiny" id="blockRemaining"></p>
+        <div class="card__actions" id="blockActions" hidden>
+          <button class="button button--ghost" id="openShortenBlockBtn" type="button">Acotar</button>
+          <button class="button button--ghost" id="openScheduleBlockBtn" type="button">Programar desbloqueo</button>
+        </div>
       </article>
 
       <article class="card card--status">
@@ -208,6 +218,163 @@
         </div>
       </article>
     </section>
+    </div><!-- /tab-resumen -->
+
+    <div class="tab-panel" id="tab-parental">
+      <section class="card">
+        <div class="card__head card__head--wrap">
+          <div>
+            <h3>Control parental por dispositivo</h3>
+            <p class="muted">
+              Las reglas se aplican por dispositivo, no por MAC. Puedes omitir
+              una regla solo por hoy sin borrarla.
+            </p>
+          </div>
+          <div class="inline-form">
+            <label class="field field--inline">
+              <span>Tu nombre</span>
+              <input id="parentalActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+            </label>
+            <button class="button button--primary" id="newRuleBtn" type="button">Nueva regla</button>
+          </div>
+        </div>
+        <div class="mini-stats">
+          <div class="mini-stat"><span id="parentalRulesCount">0</span><small>reglas</small></div>
+          <div class="mini-stat"><span id="parentalActiveCount">0</span><small>activas ahora</small></div>
+          <div class="mini-stat"><span id="parentalSkippedCount">0</span><small>omitidas hoy</small></div>
+          <div class="mini-stat"><span id="parentalBlockedDevices">—</span><small>dispositivos bloqueados</small></div>
+        </div>
+        <div class="rule-grid" id="parentalRules">
+          <p class="empty">No hay reglas parentales. Crea la primera con “Nueva regla”.</p>
+        </div>
+      </section>
+
+      <section class="grid grid--charts grid--single">
+        <article class="card">
+          <div class="card__head">
+            <h3>Minutos bloqueados por día</h3>
+            <span class="tiny">Últimos 14 días</span>
+          </div>
+          <div class="chart-wrap"><canvas id="parentalChart"></canvas></div>
+        </article>
+      </section>
+
+      <section class="card card--table">
+        <div class="card__head">
+          <h3>Registro parental</h3>
+          <span class="tiny">Más recientes primero</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Fecha</th>
+                <th>Acción</th>
+                <th>Dispositivo</th>
+                <th>Actor</th>
+                <th>Mensaje</th>
+              </tr>
+            </thead>
+            <tbody id="parentalEventsBody">
+              <tr><td colspan="5" class="empty">Sin eventos parentales.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div><!-- /tab-parental -->
+
+    <div class="tab-panel" id="tab-tablet">
+      <section class="grid grid--status">
+        <article class="card card--status">
+          <div class="card__head">
+            <h3>Dispositivo</h3>
+            <span class="badge badge--neutral" id="macDeviceBadge">Sin datos</span>
+          </div>
+          <p class="card__value" id="macDeviceName">Tablet</p>
+          <p class="muted" id="macCurrent">MAC: —</p>
+          <p class="tiny" id="macConfigHint"></p>
+        </article>
+        <article class="card card--status">
+          <div class="card__head">
+            <h3>Cambios de MAC</h3>
+            <span class="badge badge--info" id="macChangesBadge">0</span>
+          </div>
+          <p class="card__value" id="macChangesTotal">0 cambios</p>
+          <p class="muted" id="macAverage">Promedio: —</p>
+          <p class="tiny" id="macLastChange">Último cambio: —</p>
+        </article>
+        <article class="card card--status">
+          <div class="card__head">
+            <h3>Detección por nombre</h3>
+            <span class="badge badge--neutral" id="macDetectBadge">Manual</span>
+          </div>
+          <p class="card__value" id="macDetectTitle">Buscar “iPad”</p>
+          <p class="muted" id="macDetectText">
+            Cuando la tablet no esté conectada, busca equipos cuyo nombre
+            contenga “ipad” y confirma la nueva MAC.
+          </p>
+          <button class="button button--primary" id="findMacBtn" type="button">
+            Buscar iPad por nombre
+          </button>
+        </article>
+      </section>
+
+      <section class="card" id="macCandidatesCard">
+        <div class="card__head card__head--wrap">
+          <div>
+            <h3>Candidatos encontrados</h3>
+            <p class="muted" id="macCandidatesHint">
+              Pulsa “Buscar iPad por nombre” para consultar el mapa de red del router.
+            </p>
+          </div>
+          <label class="field field--inline">
+            <span>Tu nombre</span>
+            <input id="macActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+          </label>
+        </div>
+        <div id="macCandidates" class="candidate-list">
+          <p class="empty">Sin búsqueda realizada.</p>
+        </div>
+        <div class="dialog__actions">
+          <button class="button button--primary" id="applyMacBtn" type="button" disabled>
+            Confirmar nueva MAC
+          </button>
+        </div>
+      </section>
+
+      <section class="grid grid--charts grid--single">
+        <article class="card">
+          <div class="card__head">
+            <h3>Cambios de MAC por mes</h3>
+            <span class="tiny">Últimos 12 meses</span>
+          </div>
+          <div class="chart-wrap"><canvas id="macChart"></canvas></div>
+        </article>
+      </section>
+
+      <section class="card card--table">
+        <div class="card__head">
+          <h3>Historial de cambios de MAC</h3>
+          <span class="tiny">Más recientes primero</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Fecha</th>
+                <th>MAC anterior</th>
+                <th>MAC nueva</th>
+                <th>Nombre detectado</th>
+                <th>Actor</th>
+              </tr>
+            </thead>
+            <tbody id="macChangesBody">
+              <tr><td colspan="5" class="empty">Sin cambios registrados.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div><!-- /tab-tablet -->
 
     <footer class="footer">
       <span>Zona horaria: <strong>{{ timezone }}</strong></span>
@@ -332,6 +499,140 @@
       <div class="dialog__actions">
         <button type="button" class="button button--ghost" id="cancelDialogBtn">Cancelar</button>
         <button type="submit" class="button button--danger" id="confirmUnblockBtn">Confirmar desbloqueo</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editBlockDialog" class="dialog">
+    <form method="dialog" id="editBlockForm">
+      <div class="dialog__head">
+        <div>
+          <p class="eyebrow">Bloqueo activo</p>
+          <h3>Acotar o programar desbloqueo</h3>
+        </div>
+        <button type="button" class="icon-button" id="closeEditBlockDialogBtn" aria-label="Cerrar">×</button>
+      </div>
+      <p class="muted" id="editBlockCurrent">Cargando bloqueo…</p>
+
+      <label class="field">
+        <span>Tu nombre <em>(obligatorio)</em></span>
+        <input id="editBlockActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+      </label>
+      <label class="field">
+        <span>Motivo <em>(opcional)</em></span>
+        <textarea id="editBlockReason" rows="2" maxlength="300" placeholder="Ej: Se necesita terminar antes."></textarea>
+      </label>
+
+      <fieldset class="duration-fieldset">
+        <legend>Nuevo fin del bloqueo</legend>
+        <div class="duration-options">
+          <label class="duration-option">
+            <input type="radio" name="editBlockMode" value="now">
+            <span class="duration-option__body">
+              <strong>Terminar ahora</strong>
+              <small>Quita el bloqueo y aplica el cooldown normal.</small>
+            </span>
+          </label>
+          <label class="duration-option">
+            <input type="radio" name="editBlockMode" value="minutes" checked>
+            <span class="duration-option__body">
+              <strong>Acotar por minutos</strong>
+              <span class="duration-input">
+                <input id="editBlockMinutes" type="number" min="1" max="10080" value="30" inputmode="numeric">
+                <span>min</span>
+              </span>
+            </span>
+          </label>
+          <label class="duration-option">
+            <input type="radio" name="editBlockMode" value="rest_of_day">
+            <span class="duration-option__body">
+              <strong>Resto del día</strong>
+              <small>Hasta la medianoche local.</small>
+            </span>
+          </label>
+          <label class="duration-option">
+            <input type="radio" name="editBlockMode" value="datetime">
+            <span class="duration-option__body">
+              <strong>Programar desbloqueo</strong>
+              <input id="editBlockDateTime" type="datetime-local" disabled>
+              <small>Fecha y hora exactas.</small>
+            </span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="dialog__actions">
+        <button type="button" class="button button--ghost" id="cancelEditBlockBtn">Cancelar</button>
+        <button type="submit" class="button button--danger" id="confirmEditBlockBtn">Aplicar cambio</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="ruleDialog" class="dialog dialog--wide">
+    <form method="dialog" id="ruleForm">
+      <div class="dialog__head">
+        <div>
+          <p class="eyebrow">Control parental</p>
+          <h3 id="ruleDialogTitle">Nueva regla</h3>
+        </div>
+        <button type="button" class="icon-button" id="closeRuleDialogBtn" aria-label="Cerrar">×</button>
+      </div>
+      <input type="hidden" id="ruleId">
+
+      <div class="form-grid">
+        <label class="field">
+          <span>Dispositivo</span>
+          <select id="ruleDevice">
+            {% for key, device in devices.items() %}
+            <option value="{{ key }}">{{ device.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>Nombre de la regla</span>
+          <input id="ruleName" type="text" maxlength="60" placeholder="Ej: Noche entre semana">
+        </label>
+        <label class="field">
+          <span>Tu nombre <em>(obligatorio)</em></span>
+          <input id="ruleActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+        </label>
+        <label class="checkbox-field">
+          <input id="ruleEnabled" type="checkbox" checked>
+          <span>Regla habilitada</span>
+        </label>
+      </div>
+
+      <fieldset class="days-fieldset">
+        <legend>Días</legend>
+        <div class="days-grid">
+          <label><input type="checkbox" name="ruleDay" value="0"> Lun</label>
+          <label><input type="checkbox" name="ruleDay" value="1"> Mar</label>
+          <label><input type="checkbox" name="ruleDay" value="2"> Mié</label>
+          <label><input type="checkbox" name="ruleDay" value="3"> Jue</label>
+          <label><input type="checkbox" name="ruleDay" value="4"> Vie</label>
+          <label><input type="checkbox" name="ruleDay" value="5"> Sáb</label>
+          <label><input type="checkbox" name="ruleDay" value="6"> Dom</label>
+        </div>
+      </fieldset>
+
+      <fieldset class="time-fieldset">
+        <legend>Horario</legend>
+        <div class="time-slider-row">
+          <span class="time-slider-label">Inicio</span>
+          <input id="ruleStartRange" type="range" min="0" max="1439" step="5" value="1320">
+          <input id="ruleStartTime" type="text" inputmode="numeric" maxlength="5" value="22:00" placeholder="22:00">
+        </div>
+        <div class="time-slider-row">
+          <span class="time-slider-label">Fin</span>
+          <input id="ruleEndRange" type="range" min="0" max="1440" step="5" value="1380">
+          <input id="ruleEndTime" type="text" inputmode="numeric" maxlength="5" value="23:00" placeholder="24:00">
+        </div>
+        <p class="tiny" id="ruleRangeHint">La regla se aplica de 22:00 a 23:00.</p>
+      </fieldset>
+
+      <div class="dialog__actions">
+        <button type="button" class="button button--ghost" id="cancelRuleBtn">Cancelar</button>
+        <button type="submit" class="button button--primary" id="saveRuleBtn">Guardar regla</button>
       </div>
     </form>
   </dialog>

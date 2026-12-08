@@ -11,7 +11,7 @@ from pathlib import Path
 from app.actors import ActorContext
 from app.config import load_app_config
 from app.db import Database
-from app.router import ClientInfo, RouterError
+from app.router import ClientInfo, NetworkDevice, RouterError
 from app.service import AutomationService
 from app.utils import normalize_mac
 
@@ -26,6 +26,7 @@ class FakeRouter:
         self.clients: list[ClientInfo] = []
         self.mac_auth_mode = 0
         self.mac_auth_entries: set[str] = set()
+        self.network_devices: list[NetworkDevice] = []
         self.fail_get = False
         self.fail_add = False
         self.fail_remove = False
@@ -34,6 +35,9 @@ class FakeRouter:
         if self.fail_get:
             raise RouterError("router caído")
         return list(self.clients)
+
+    def get_network_devices(self) -> list[NetworkDevice]:
+        return list(self.network_devices)
 
     def prepare_mac_auth_block(self, mac: str, ssid_index: int = 0) -> dict:
         if self.fail_add:
@@ -68,6 +72,19 @@ class FakeRouter:
             self.mac_auth_mode = int(state.get("previous_mode", 0))
         return removed
 
+    def get_mac_auth_entries(
+        self, mode: int | None = None, ssid_index: int = 0
+    ) -> list[str]:
+        effective = self.mac_auth_mode if mode is None else int(mode)
+        if effective != 1:
+            return []
+        return sorted(self.mac_auth_entries)
+
+    def set_mac_auth_mode(self, mode: int, ssid_index: int = 0) -> None:
+        if mode not in {0, 1, 2}:
+            raise ValueError("modo inválido")
+        self.mac_auth_mode = mode
+
     def get_mac_auth_snapshot(self, ssid_index: int = 0) -> dict:
         return {
             "ssid_index": ssid_index,
@@ -93,8 +110,9 @@ class AutomationServiceTests(unittest.TestCase):
             db_path=self.db_path,
             automation_dry_run=False,
             automation_enabled=True,
+            block_duration_hours=2.0,
         )
-        self.db = Database(self.db_path)
+        self.db = Database(":memory:")
         self.db.init_schema()
         self.router = FakeRouter()
         self.router.clients = both_devices()
@@ -338,6 +356,212 @@ class AutomationServiceTests(unittest.TestCase):
         with self.assertRaises(RouterError):
             self.service.process_expirations(now=self.t0 + timedelta(hours=2))
         self.assertIsNotNone(self.db.get_active_block())
+
+    # ------------------------------------------------------------------
+    # Edición / programación del bloqueo
+    # ------------------------------------------------------------------
+    def test_edit_active_block_minutes_and_now(self):
+        actor = ActorContext(name="Elena", source="dashboard")
+        block = self.service.manual_block(actor, now=self.t0, duration_minutes=120)
+        block_id = block["block_id"]
+
+        changed = self.service.edit_active_block(
+            actor,
+            block_id=block_id,
+            mode="minutes",
+            duration_minutes=10,
+            now=self.t0 + timedelta(minutes=5),
+        )
+        self.assertTrue(changed["ok"])
+        active = self.db.get_block(block_id)
+        self.assertEqual(
+            datetime.fromisoformat(active["planned_end_at"]),
+            self.t0 + timedelta(minutes=15),
+        )
+        self.assertEqual(self.db.recent_events()[0]["event_type"], "block_edit")
+
+        ended = self.service.edit_active_block(
+            actor,
+            block_id=block_id,
+            mode="now",
+            reason="Se terminó antes",
+            now=self.t0 + timedelta(minutes=6),
+        )
+        self.assertTrue(ended["ok"])
+        self.assertIsNone(self.db.get_active_block())
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        self.assertTrue(self.db.get_state("autoblock_cooldown_until"))
+
+    def test_edit_active_block_datetime(self):
+        actor = ActorContext(name="Elena", source="dashboard")
+        block = self.service.manual_block(actor, now=self.t0, duration_minutes=120)
+        changed = self.service.edit_active_block(
+            actor,
+            block_id=block["block_id"],
+            mode="datetime",
+            end_at_local="2026-12-06T16:30",
+            now=self.t0 + timedelta(minutes=10),
+        )
+        self.assertTrue(changed["ok"])
+        active = self.db.get_block(block["block_id"])
+        self.assertEqual(
+            datetime.fromisoformat(active["planned_end_at"]),
+            datetime(2026, 12, 6, 21, 30, tzinfo=timezone.utc),
+        )
+
+    # ------------------------------------------------------------------
+    # Cambio de MAC de la tablet
+    # ------------------------------------------------------------------
+    def test_mac_candidates_and_update_follow_parental_device(self):
+        actor = ActorContext(name="Marta", ip="192.168.1.80", source="dashboard")
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Marta", "192.168.1.50", "AA:BB:CC:DD:EE:01"),
+            NetworkDevice("iPhone", "192.168.1.51", "AA:BB:CC:DD:EE:02"),
+        ]
+        self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        found = self.service.find_mac_candidates("tablet", now=self.t0)
+        self.assertFalse(found["connected"])
+        self.assertEqual(len(found["candidates"]), 1)
+        self.assertEqual(found["candidates"][0]["mac"], "AA:BB:CC:DD:EE:01")
+
+        result = self.service.update_device_mac(
+            actor,
+            device_key="tablet",
+            new_mac="AA:BB:CC:DD:EE:01",
+            detected_name="iPad de Marta",
+            detected_ip="192.168.1.50",
+            now=self.t0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            self.service.config.devices["tablet"].mac_normalized,
+            "AA:BB:CC:DD:EE:01",
+        )
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertIn("AA:BB:CC:DD:EE:01", self.router.mac_auth_entries)
+        self.assertEqual(self.db.recent_mac_changes()[0]["new_mac"], "AA:BB:CC:DD:EE:01")
+
+        second = self.service.update_device_mac(
+            actor,
+            device_key="tablet",
+            new_mac="AA:BB:CC:DD:EE:03",
+            now=self.t0 + timedelta(days=3),
+        )
+        self.assertTrue(second["ok"])
+        management = self.service.get_mac_management("tablet", now=self.t0 + timedelta(days=3))
+        self.assertEqual(management["stats"]["total_changes"], 2)
+        self.assertEqual(management["stats"]["average_days"], 3.0)
+        status = self.service.get_status(now=self.t0 + timedelta(days=3))
+        self.assertEqual(
+            status["devices"]["tablet"]["mac"], "AA:BB:CC:DD:EE:03"
+        )
+
+    # ------------------------------------------------------------------
+    # Reglas parentales
+    # ------------------------------------------------------------------
+    def test_parental_rule_active_skip_and_delete(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rule = self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        self.assertTrue(rule["active_now"])
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        status = self.service.get_parental_status(now=self.t0)
+        self.assertEqual(status["stats"]["active_now_count"], 1)
+
+        skipped = self.service.set_parental_skip(
+            actor, rule["id"], True, now=self.t0
+        )
+        self.assertTrue(skipped["skipped_today"])
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+
+        restored = self.service.set_parental_skip(
+            actor, rule["id"], False, now=self.t0
+        )
+        self.assertFalse(restored["skipped_today"])
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        self.service.delete_parental_rule(actor, rule["id"], now=self.t0)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        sessions = self.db.parental_sessions_since(
+            self.t0 - timedelta(days=1)
+        )
+        self.assertEqual(len(sessions), 2)
+        self.assertTrue(all(s["device_key"] == "tablet" for s in sessions))
+
+    def test_parental_overnight_rule_and_coexistence_with_block(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        # Domingo 00:30 local; la regla empezó el sábado 23:00.
+        overnight_moment = datetime(2026, 12, 6, 5, 30, tzinfo=timezone.utc)
+        rule = self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Noche",
+            days=[5],
+            start_minute=23 * 60,
+            end_minute=60,
+            now=self.t0,
+        )
+        result = self.service.process_parental(now=overnight_moment)
+        self.assertIn(rule["id"], result["active_rule_ids"])
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        # Omitir hoy también debe cortar la cola después de medianoche.
+        self.service.set_parental_skip(
+            actor, rule["id"], True, now=overnight_moment
+        )
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.service.set_parental_skip(
+            actor, rule["id"], False, now=overnight_moment
+        )
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        afternoon = self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        self.assertTrue(afternoon["active_now"])
+        self.service.check_cycle(now=self.t0)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+        self.service.process_expirations(now=self.t0 + timedelta(hours=2))
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+
+        self.service.delete_parental_rule(actor, afternoon["id"], now=self.t0)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
 
 
 if __name__ == "__main__":

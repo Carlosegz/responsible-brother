@@ -29,8 +29,8 @@ automation:
   target_device: "projector"
   # Dispositivos que deben estar conectados para disparar el bloqueo.
   monitored_devices: ["projector", "tablet"]
-  check_interval_minutes: 30
-  block_duration_hours: 2
+  check_interval_minutes: 3
+  block_duration_hours: 0.25
   timezone: "America/Bogota"
 
 web:

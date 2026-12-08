@@ -26,7 +26,7 @@ from .service import AutomationService
 LOGGER = logging.getLogger(__name__)
 
 REASON_LABELS = {
-    "auto_expiry": "Expiración 2 h",
+    "auto_expiry": "Expiración programada",
     "manual": "Manual",
     "rule_missing": "Regla faltante",
     "sin_motivo": "Sin motivo",
@@ -56,6 +56,21 @@ def _actor_from_request(actor_name: str, config: AppConfig):
         user_agent=request.user_agent.string,
         router_host=router_host,
     )
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "si", "sí", "on"}
+
+
+def _require_actor(payload: dict[str, Any], config: AppConfig):
+    name = str(payload.get("actor") or "").strip()
+    if not name:
+        raise ValueError("Debes indicar tu nombre para registrar la acción.")
+    return _actor_from_request(name, config)
 
 
 def _parse_duration(
@@ -140,6 +155,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             check_interval_minutes=config.check_interval_minutes,
             block_duration_hours=config.block_duration_hours,
             block_duration_minutes=int(round(config.block_duration_hours * 60)),
+            devices=config.devices,
         )
 
     @app.route("/api/dashboard")
@@ -166,6 +182,8 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             for block in database.recent_blocks(20)
         ]
         counts = database.counts_summary()
+        parental = service.get_parental_status(now)
+        mac_management = service.get_mac_management("tablet", now)
 
         return jsonify(
             {
@@ -176,6 +194,8 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                     "reasons": reasons,
                     "actors": actors,
                 },
+                "parental": parental,
+                "mac_management": mac_management,
                 "recent_events": recent_events,
                 "recent_blocks": recent_blocks,
                 "counts": counts,
@@ -336,6 +356,274 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                         "ok": False,
                         "error": "Error inesperado al levantar el bloqueo. Revisa los logs.",
                     }
+                ),
+                500,
+            )
+
+    @app.route("/api/block/<int:block_id>/edit", methods=["POST"])
+    def api_edit_block(block_id: int) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            raw_minutes = payload.get("minutes")
+            minutes = None
+            if raw_minutes not in (None, ""):
+                minutes = int(raw_minutes)
+            result = service.edit_active_block(
+                actor,
+                block_id=block_id,
+                mode=str(payload.get("mode") or "").strip().lower(),
+                reason=str(payload.get("reason") or "").strip() or None,
+                duration_minutes=minutes,
+                end_at_local=str(payload.get("end_at_local") or "").strip() or None,
+            )
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al editar el bloqueo.")
+            return (
+                jsonify({"ok": False, "error": f"No se pudo editar el bloqueo: {exc}"}),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado al editar el bloqueo.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado al editar el bloqueo."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices/<device_key>/mac-candidates")
+    def api_mac_candidates(device_key: str) -> Any:
+        try:
+            result = service.find_mac_candidates(device_key)
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router buscando la MAC de la tablet.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"No se pudo consultar el router: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado buscando candidatos de MAC.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado buscando la MAC."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices/<device_key>/mac", methods=["POST"])
+    def api_update_device_mac(device_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            result = service.update_device_mac(
+                actor,
+                device_key=device_key,
+                new_mac=str(payload.get("mac") or "").strip(),
+                detected_name=str(payload.get("detected_name") or "").strip()
+                or None,
+                detected_ip=str(payload.get("detected_ip") or "").strip() or None,
+                reason=str(payload.get("reason") or "").strip() or None,
+            )
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router actualizando la MAC.")
+            return (
+                jsonify({"ok": False, "error": f"No se pudo actualizar la MAC: {exc}"}),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado actualizando la MAC.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la MAC."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental", methods=["GET"])
+    def api_parental() -> Any:
+        return jsonify({"ok": True, **service.get_parental_status()})
+
+    @app.route("/api/parental/rules", methods=["POST"])
+    def api_parental_create() -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            result = service.create_parental_rule(
+                actor,
+                device_key=str(payload.get("device_key") or ""),
+                name=str(payload.get("name") or ""),
+                days=payload.get("days") or [],
+                start_minute=payload.get("start_minute"),
+                end_minute=payload.get("end_minute"),
+                enabled=_as_bool(payload.get("enabled"), True),
+            )
+            return jsonify({"ok": True, "rule": result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al crear regla parental.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se guardó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado creando regla parental.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado creando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/rules/<int:rule_id>", methods=["PUT"])
+    def api_parental_update(rule_id: int) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            result = service.update_parental_rule(
+                actor,
+                rule_id,
+                device_key=str(payload.get("device_key") or ""),
+                name=str(payload.get("name") or ""),
+                days=payload.get("days") or [],
+                start_minute=payload.get("start_minute"),
+                end_minute=payload.get("end_minute"),
+                enabled=_as_bool(payload.get("enabled"), True),
+            )
+            return jsonify({"ok": True, "rule": result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al actualizar regla parental.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se actualizó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado actualizando regla parental.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/rules/<int:rule_id>", methods=["DELETE"])
+    def api_parental_delete(rule_id: int) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            return jsonify(service.delete_parental_rule(actor, rule_id))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al eliminar regla parental.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se eliminó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado eliminando regla parental.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado eliminando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/rules/<int:rule_id>/skip", methods=["POST"])
+    def api_parental_skip(rule_id: int) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            result = service.set_parental_skip(
+                actor,
+                rule_id,
+                _as_bool(payload.get("skip"), True),
+                reason=str(payload.get("reason") or "").strip() or None,
+            )
+            return jsonify({"ok": True, "rule": result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al omitir regla parental.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se actualizó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado omitiendo regla parental.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/rules/<int:rule_id>/enabled", methods=["POST"])
+    def api_parental_enabled(rule_id: int) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, config)
+            result = service.set_parental_rule_enabled(
+                actor,
+                rule_id,
+                _as_bool(payload.get("enabled"), True),
+            )
+            return jsonify({"ok": True, "rule": result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al habilitar regla parental.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se actualizó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado habilitando regla parental.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la regla."}
                 ),
                 500,
             )

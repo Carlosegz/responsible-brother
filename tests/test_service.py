@@ -287,13 +287,27 @@ class AutomationServiceTests(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(active["planned_end_at"]), expected)
         self.assertIn("resto del día", result["duration_label"])
 
-    def test_manual_block_requires_both_connected(self):
+    def test_manual_block_requires_both_connected_only_when_requested(self):
         self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
         actor = ActorContext(name="Carlos", source="script")
         with self.assertRaises(ValueError):
-            self.service.manual_block(actor, now=self.t0)
+            self.service.manual_block(
+                actor, now=self.t0, require_both_connected=True
+            )
         self.assertIsNone(self.db.get_active_block())
         self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_manual_block_offline_device_without_special_rule(self):
+        # El proyector puede bloquearse sin exigir que la tablet esté conectada.
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+        actor = ActorContext(name="Carlos", source="script")
+        result = self.service.manual_block(
+            actor, duration_minutes=15, device_keys=["projector"], now=self.t0
+        )
+        self.assertTrue(result["ok"])
+        active = self.db.get_active_block()
+        self.assertEqual(active["mac"], PROJECTOR)
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
 
     def test_manual_block_force_without_both_connected(self):
         self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
@@ -562,6 +576,230 @@ class AutomationServiceTests(unittest.TestCase):
         self.service.delete_parental_rule(actor, afternoon["id"], now=self.t0)
         self.assertNotIn(TABLET, self.router.mac_auth_entries)
         self.assertEqual(self.router.mac_auth_mode, 0)
+
+    # ------------------------------------------------------------------
+    # Dispositivos múltiples y configuración interactiva
+    # ------------------------------------------------------------------
+    def test_devices_are_persisted_and_discovered(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        added = self.service.add_device(
+            actor,
+            name="Consola de juegos",
+            mac="AA:BB:CC:DD:EE:10",
+            now=self.t0,
+        )
+        key = added["key"]
+        self.assertIn(key, self.service.config.devices)
+        self.assertEqual(self.db.get_device(key)["name"], "Consola de juegos")
+
+        self.router.network_devices = [
+            NetworkDevice("Consola de juegos", "192.168.1.70", "AA:BB:CC:DD:EE:10"),
+            NetworkDevice("iPad de Marta", "192.168.1.50", "AA:BB:CC:DD:EE:11"),
+        ]
+        self.router.clients = both_devices() + [
+            ClientInfo("AA:BB:CC:DD:EE:10", "192.168.1.70", "5G", True)
+        ]
+        discovered = self.service.discover_devices(now=self.t0)
+        self.assertTrue(any(item["device_key"] == key for item in discovered["connected"]))
+        self.assertTrue(any(item["already_added"] for item in discovered["devices"]))
+
+        # Una nueva instancia sobre la misma base recupera el dispositivo.
+        second = AutomationService(self.config, self.db, FakeRouter())
+        self.assertEqual(
+            second.config.devices[key].mac_normalized, "AA:BB:CC:DD:EE:10"
+        )
+
+    def test_manual_block_multiple_devices_and_independent_unblock(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        added = self.service.add_device(
+            actor,
+            name="Consola",
+            mac="AA:BB:CC:DD:EE:10",
+            now=self.t0,
+        )
+        key = added["key"]
+        result = self.service.manual_block(
+            actor,
+            duration_minutes=30,
+            device_keys=["tablet", key],
+            now=self.t0,
+        )
+        self.assertEqual(len(result["block_ids"]), 2)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+        self.assertEqual(len(self.db.get_active_blocks()), 2)
+
+        unblocked = self.service.unblock_for_day(
+            actor,
+            duration_minutes=10,
+            device_keys=["tablet"],
+            now=self.t0 + timedelta(minutes=5),
+        )
+        self.assertEqual(len(unblocked["block_ids"]), 1)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        suppression = self.db.get_active_suppression(
+            self.t0 + timedelta(minutes=6), device_key="tablet"
+        )
+        self.assertIsNotNone(suppression)
+        self.assertEqual(suppression["device_key"], "tablet")
+
+    def test_other_device_block_does_not_prevent_auto_target_block(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        added = self.service.add_device(
+            actor, name="Consola", mac="AA:BB:CC:DD:EE:10", now=self.t0
+        )
+        self.service.manual_block(
+            actor,
+            duration_minutes=30,
+            device_keys=[added["key"]],
+            now=self.t0,
+        )
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+        self.assertEqual(result["action"], "blocked")
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+
+    def test_per_device_suppression_does_not_pause_auto_target(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        # No hay bloqueo activo: la supresión es solo para la tablet.
+        self.service.unblock_for_day(
+            actor,
+            duration_minutes=30,
+            device_keys=["tablet"],
+            now=self.t0,
+        )
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=1))
+        self.assertEqual(result["action"], "blocked")
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_parental_rules_can_be_created_for_multiple_devices(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rules = self.service.create_parental_rules(
+            actor,
+            device_keys=["projector", "tablet"],
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(
+            {rule["device_key"] for rule in rules}, {"projector", "tablet"}
+        )
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        status = self.service.get_parental_status(now=self.t0)
+        self.assertEqual(status["stats"]["rules_count"], 2)
+
+    def test_settings_update_persists_and_applies(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        result = self.service.update_settings(
+            actor,
+            {
+                "automation_dry_run": True,
+                "check_interval_minutes": 7,
+                "block_duration_hours": 0.5,
+                "target_device": "tablet",
+                "monitored_devices": ["projector", "tablet"],
+                "timezone": "America/Bogota",
+                "router_timeout_seconds": 20,
+                "router_base_url": "https://192.168.1.1:8000",
+                "router_verify_tls": False,
+                "mac_auth_ssid_index": 0,
+                "automation_enabled": True,
+            },
+            now=self.t0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.service.config.check_interval_minutes, 7)
+        self.assertEqual(self.service.config.target_device, "tablet")
+        self.assertTrue(self.service.config.automation_dry_run)
+        self.assertEqual(self.db.get_setting("check_interval_minutes"), "7")
+
+        second = AutomationService(self.config, self.db, FakeRouter())
+        self.assertEqual(second.config.check_interval_minutes, 7)
+        self.assertEqual(second.config.target_device, "tablet")
+
+        with self.assertRaises(ValueError):
+            self.service.update_settings(
+                actor, {"timezone": "No/Existe"}, now=self.t0
+            )
+        with self.assertRaises(ValueError):
+            self.service.update_settings(
+                actor, {"target_device": "inexistente"}, now=self.t0
+            )
+        with self.assertRaises(ValueError):
+            self.service.update_settings(
+                actor, {"monitored_devices": ["inexistente"]}, now=self.t0
+            )
+
+    def test_settings_reject_ssid_change_with_active_block(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.manual_block(
+            actor, duration_minutes=30, device_keys=["projector"], now=self.t0
+        )
+        with self.assertRaises(ValueError):
+            self.service.update_settings(
+                actor, {"mac_auth_ssid_index": 1}, now=self.t0
+            )
+
+    def test_expiration_cooldown_only_applies_to_auto_target(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        added = self.service.add_device(
+            actor, name="Consola", mac="AA:BB:CC:DD:EE:10", now=self.t0
+        )
+        self.service.manual_block(
+            actor,
+            duration_minutes=10,
+            device_keys=[added["key"]],
+            now=self.t0,
+        )
+        self.service.process_expirations(now=self.t0 + timedelta(minutes=11))
+        self.assertIn(
+            self.db.get_state("autoblock_cooldown_until"), (None, "")
+        )
+
+        self.service.manual_block(
+            actor,
+            duration_minutes=10,
+            device_keys=["projector"],
+            now=self.t0 + timedelta(minutes=12),
+        )
+        self.service.process_expirations(now=self.t0 + timedelta(minutes=23))
+        self.assertTrue(self.db.get_state("autoblock_cooldown_until"))
+
+    def test_device_delete_guards_rules_and_target(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        added = self.service.add_device(
+            actor, name="Consola", mac="AA:BB:CC:DD:EE:10", now=self.t0
+        )
+        key = added["key"]
+        self.service.create_parental_rule(
+            actor,
+            device_key=key,
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        with self.assertRaises(ValueError):
+            self.service.delete_device(actor, device_key=key, now=self.t0)
+        self.service.delete_parental_rule(
+            actor,
+            self.service.get_parental_status(now=self.t0)["rules"][0]["id"],
+            now=self.t0,
+        )
+        deleted = self.service.delete_device(actor, device_key=key, now=self.t0)
+        self.assertTrue(deleted["ok"])
+        self.assertNotIn(key, self.service.config.devices)
+        with self.assertRaises(ValueError):
+            self.service.delete_device(
+                actor, device_key=self.service.config.target_device, now=self.t0
+            )
 
 
 if __name__ == "__main__":

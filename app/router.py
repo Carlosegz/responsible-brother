@@ -101,6 +101,30 @@ class RouterClient:
         # el scheduler y los hilos del dashboard.
         self._lock = threading.RLock()
 
+    def configure(
+        self,
+        *,
+        base_url: str | None = None,
+        verify_tls: bool | None = None,
+        timeout: float | None = None,
+        password: str | None = None,
+    ) -> None:
+        """Aplica cambios de conexión sin recrear el cliente compartido."""
+        with self._lock:
+            if base_url is not None:
+                new_url = base_url.rstrip("/")
+                if new_url != self.base_url:
+                    self.base_url = new_url
+                    # Galletas del portal anterior no aplican al nuevo host.
+                    self.session.cookies.clear()
+            if verify_tls is not None:
+                self.verify_tls = bool(verify_tls)
+                self.session.verify = self.verify_tls
+            if timeout is not None:
+                self.timeout = float(timeout)
+            if password is not None:
+                self.password = password
+
     # ------------------------------------------------------------------
     # Sesión
     # ------------------------------------------------------------------

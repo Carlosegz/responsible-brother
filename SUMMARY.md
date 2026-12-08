@@ -2,43 +2,56 @@
 
 ## Objetivo
 
-Convertir la automatización del proyector en una plataforma local de gestión de
-pantallas para el router MitraStar:
+Plataforma local de gestión de pantallas para el router MitraStar:
 
-- bloquear el proyector cuando proyector y tablet estén conectados;
-- editar o programar el fin de un bloqueo activo;
-- gestionar reglas parentales propias por dispositivo;
-- detectar manualmente la nueva MAC de la tablet/iPad;
+- registrar y descubrir varios dispositivos, con alta manual o desde el router;
+- bloquear y desbloquear cualquier dispositivo, individualmente o en lote;
+- mantener el bloqueo automático opcional del objetivo cuando los monitoreados
+  están conectados;
+- editar o programar el fin de cada bloqueo activo;
+- gestionar reglas parentales propias para uno o varios dispositivos;
+- detectar manualmente la nueva MAC de cualquier dispositivo;
+- configurar automatización, tiempos, objetivo, monitoreados, zona horaria,
+  SSID y conexión al router desde la web y aplicar los cambios en caliente;
 - auditar todo en SQLite y mostrarlo en un dashboard.
 
 ## Resultado
 
 Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
 
-- Scheduler cada 30 minutos y tick de expiraciones/reglas parentales cada 30 s.
+- Scheduler dinámico según `check_interval_minutes`; expiraciones y reglas
+  parentales cada 30 s. Corre aunque la automatización esté deshabilitada.
+- Dispositivos en SQLite (`devices`), con alta manual y descubrimiento de
+  clientes/mapa de red; `config.yaml` solo siembra la primera vez.
+- Configuración interactiva en SQLite (`settings`) con aplicación en caliente;
+  host, puerto, rutas y credenciales siguen requiriendo reinicio.
 - Bloqueo real mediante **MAC Authentication** del router en modo **Deny**.
-- Bloqueo manual por minutos o resto del día.
-- Edición del bloqueo activo:
+- Bloqueo manual por dispositivo o selección múltiple, por minutos o resto del
+  día, sin exigir conexión ni depender del proyector.
+- Edición de cada bloqueo activo:
   - terminar ahora, con cooldown normal;
   - acotar por minutos;
   - acotar hasta el resto del día;
   - programar un fin con fecha y hora exactas.
-- Control parental propio por dispositivo:
+- Supresión temporal por dispositivo; un desbloqueo de la tablet no pausa el
+  bloqueo automático del proyector.
+- Control parental propio:
+  - reglas para uno o varios dispositivos a la vez;
   - reglas por días y horario;
   - slider y entradas `HH:MM`/`24:00`;
   - rangos que cruzan medianoche;
   - habilitar/deshabilitar;
   - omitir solo por hoy y reactivar.
-- Detección manual de nueva MAC:
+- Detección manual de nueva MAC para cualquier dispositivo:
   - consulta el mapa de red del router;
-  - busca nombres que contengan `ipad`;
+  - busca nombres parecidos al dispositivo o que contengan `ipad`;
   - confirma la MAC manualmente;
   - guarda la MAC vigente y el historial en SQLite.
 - Estadísticas:
   - cambios de MAC, promedio de días y gráfico mensual;
   - minutos bloqueados por día y dispositivo;
   - auditoría de bloqueos, ediciones, cambios de MAC y reglas parentales.
-- Pruebas unitarias y de API: **43/43 OK**.
+- Pruebas unitarias y de API: **57/57 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -86,20 +99,21 @@ En la última revisión:
 
 ### Bloqueo automático, manual y edición
 
-1. Cada 30 minutos se consultan los clientes de 2.4 GHz y 5 GHz.
-2. Si proyector y tablet están conectados, y no hay bloqueo, supresión o
-   cooldown, se activa Deny y se agrega la MAC del proyector.
+1. Cada `check_interval_minutes` se consultan los clientes de 2.4 y 5 GHz.
+2. Si el objetivo y los monitoreados están conectados, y el objetivo no tiene
+   bloqueo, supresión o cooldown, se activa Deny y se agrega su MAC.
 3. Cada 30 segundos se revisan expiraciones. Al cumplirse el fin programado se
-   recalcula la lista Deny y se cierra el bloqueo.
-4. El bloqueo manual exige ambos equipos conectados y permite minutos o resto
-   del día.
+   recalcula la lista Deny y se cierra ese bloqueo.
+4. El bloqueo manual acepta `device_keys` y permite minutos o resto del día.
+   No exige conexión; el parámetro `require_both_connected=True` conserva la
+   validación antigua para scripts/CLI.
 5. `edit_active_block` permite:
    - `now`: termina el bloqueo y aplica cooldown;
    - `minutes`: fija un nuevo fin;
    - `rest_of_day`: fija la medianoche local;
    - `datetime`: programa fecha y hora exactas.
-6. El desbloqueo manual crea una supresión temporal. Las reglas parentales
-   activas no se desactivan con ese botón.
+6. El desbloqueo manual crea una supresión por dispositivo. Las reglas
+   parentales activas no se desactivan con ese botón.
 
 ### Coordinador de MAC Authentication
 
@@ -127,28 +141,32 @@ reconciliaciones para evitar carreras entre scheduler y dashboard.
 La app no usa las reglas parentales del router. Si el PC se apaga con una regla
 activa, el router mantiene la MAC en Deny hasta que la app vuelva a arrancar.
 
-### Cambio de MAC de la tablet
+### Cambio de MAC por dispositivo
 
 `RouterClient.get_network_devices()` lee `network_map_draw.cgi`, que entrega
 nombre, IP y MAC. El dashboard:
 
-1. consulta el estado real de la tablet;
-2. si está desconectada, busca nombres con `ipad`;
-3. muestra candidatos y permite abrir otros dispositivos;
-4. confirma la nueva MAC manualmente.
+1. permite elegir cualquier dispositivo registrado;
+2. consulta su estado real;
+3. si está desconectado, busca nombres parecidos o con `ipad`;
+4. muestra candidatos y permite abrir otros dispositivos;
+5. confirma la nueva MAC manualmente.
 
-La MAC vigente se guarda en `device_macs`; `config.yaml` queda como respaldo
-inicial. `mac_changes` guarda el historial. Las reglas parentales y los bloqueos
-activos se reasignan al dispositivo usando la MAC nueva.
+La MAC vigente se guarda en `devices`; `config.yaml` queda como respaldo inicial.
+`mac_changes` guarda el historial. Las reglas parentales y los bloqueos activos
+se reasignan al dispositivo usando la MAC nueva.
 
 ## Base de datos
 
 `data/audit.db`:
 
+- `devices`: registro de dispositivos (fuente de verdad).
+- `settings`: overrides de configuración interactiva.
 - `blocks`: bloqueos, fin previsto, fin real, trigger y estado del router.
-- `events`: bloqueos, desbloqueos, `block_edit`, `mac_change`, actor e IP.
-- `suppressions`: desbloqueos manuales temporales.
-- `device_macs`: MAC vigente cuando se actualizó desde el dashboard.
+- `events`: bloqueos, desbloqueos, `block_edit`, `mac_change`, `device_*`,
+  `settings_change`, actor e IP.
+- `suppressions`: desbloqueos manuales temporales por `device_key`.
+- `device_macs`: compatibilidad con versiones anteriores.
 - `mac_changes`: historial de cambios de MAC.
 - `parental_rules`: reglas parentales propias.
 - `parental_skips`: omisiones por día.
@@ -158,14 +176,18 @@ activos se reasignan al dispositivo usando la MAC nueva.
 
 ## Dashboard
 
-Tres pestañas:
+Cinco pestañas:
 
-- **Resumen**: estado, bloqueo activo, tiempo restante, acciones de bloqueo,
-  edición/programación, gráficos y auditoría.
-- **Control parental**: reglas, estado, omitir hoy, editar/eliminar, gráfico de
-  minutos bloqueados y registro parental.
-- **Tablet / MAC**: MAC actual, estadísticas de cambios, búsqueda por nombre
-  “ipad”, confirmación manual, gráfico mensual e historial.
+- **Resumen**: estado, bloqueos activos, tiempo restante, acciones de
+  bloqueo/desbloqueo múltiple, edición/programación, gráficos y auditoría.
+- **Dispositivos**: tabla, alta manual, descubrimiento desde el router,
+  selección múltiple, edición, borrado protegido y accesos a MAC/reglas.
+- **Control parental**: reglas para varios dispositivos, estado, omitir hoy,
+  editar/eliminar, gráfico de minutos bloqueados y registro parental.
+- **MAC e historial**: selector de dispositivo, MAC actual, estadísticas de
+  cambios, búsqueda en el mapa de red, confirmación manual, gráfico e historial.
+- **Configuración**: automatización, tiempos, objetivo/monitoreados, zona
+  horaria, router/SSID y valores de solo lectura con aviso de reinicio.
 
 URL: `http://localhost:8080`
 
@@ -175,7 +197,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 43/43 OK |
+| `python -m unittest discover -s tests -v` | 57/57 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Lectura de MAC Authentication con sesión reemplazada | OK, reautentica solo |
@@ -187,7 +209,7 @@ PIN inicial: `795522` (configurable en `.env`).
 | Convivencia bloqueo + regla parental | OK, la MAC parental permanece |
 | Cambio de MAC con regla parental activa | OK, migra la MAC bloqueada |
 | Edición de bloqueo por minutos/fecha/ahora | OK |
-| APIs `/api/block/<id>/edit`, `/api/parental/*`, `/api/devices/*` | OK |
+| APIs `/api/block/<id>/edit`, `/api/parental/*`, `/api/devices/*`, `/api/settings` | OK |
 | UI: pestañas, slider, omitir hoy, candidatos y edición | OK, sin errores JS |
 
 No se aplicaron reglas parentales reales sobre la tablet para no interrumpir su
@@ -196,15 +218,15 @@ uso; esa parte se validó con router falso y pruebas de servicio/API.
 ## Archivos principales
 
 ```
-config.yaml                 Configuración de dispositivos, tiempos y SSID
+config.yaml                 Valores iniciales de configuración y dispositivos
 .env                        Credenciales y PIN (ignorado por git)
 requirements.txt            Dependencias
 run.py                      Dashboard + scheduler
-app/config.py               Carga y validación
+app/config.py               Carga y validación inicial
 app/router.py               Cliente del portal, MAC Authentication y mapa de red
-app/db.py                   SQLite, migraciones y consultas
+app/db.py                   SQLite, migraciones, dispositivos y settings
 app/mac_auth.py             Coordinador de la lista Deny
-app/service.py              Bloqueos, edición, parental y cambio de MAC
+app/service.py              Dispositivos, configuración, bloqueos, parental y MAC
 app/scheduler.py            Planificador
 app/web.py                  Flask, API y autenticación por PIN
 app/templates/              Dashboard y login
@@ -238,9 +260,12 @@ python scripts/unblock_day.py --actor "Nombre" --reason "Motivo" --minutes 45
 
 ## Notas
 
-- La MAC de la tablet se puede actualizar desde el dashboard; queda en SQLite y
-  `config.yaml` se conserva como respaldo.
-- `mac_auth.ssid_index: 0` corresponde a `ZAGU` / `ZAGU-5GHz`.
+- Los dispositivos y la configuración interactiva viven en SQLite; `config.yaml`
+  solo aporta valores iniciales y credenciales de arranque.
+- `mac_auth.ssid_index: 0` corresponde a `ZAGU` / `ZAGU-5GHz` y se puede cambiar
+  en Configuración solo sin bloqueos ni reglas parentales activas.
+- Host, puerto, base de datos, logs y credenciales de `.env` siguen requiriendo
+  reiniciar `run.py`; el resto se aplica al guardar.
 - El portal admite una sola sesión. Si otro proceso o el navegador inicia
   sesión, el cliente detecta la página de reemplazo y se reautentica solo.
 - El cierre TLS abrupto del router se tolera al leer las respuestas.

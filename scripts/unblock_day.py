@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Levanta el bloqueo por minutos o por el resto del día."""
+"""Levanta bloqueos por dispositivo y aplica una supresión temporal."""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ from app.router import RouterError  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Levanta el bloqueo del proyector y evita nuevos bloqueos por el "
-            "tiempo indicado. Sin opciones, usa el resto del día."
+            "Levanta los bloqueos seleccionados y evita nuevos bloqueos por el "
+            "tiempo indicado. Sin --device levanta todos los activos; sin "
+            "duración usa el resto del día."
         )
     )
     parser.add_argument(
@@ -45,11 +46,22 @@ def main() -> int:
         action="store_true",
         help="Desbloquear hasta la medianoche local (comportamiento por defecto).",
     )
+    parser.add_argument(
+        "--device",
+        action="append",
+        default=None,
+        help=(
+            "Clave del dispositivo a desbloquear; puede repetirse. "
+            "Sin esta opción se levantan todos los bloqueos activos."
+        ),
+    )
     parser.add_argument("--config", type=str, default=None, help="Ruta a config.yaml.")
     args = parser.parse_args()
 
     context = build_context(config_path=args.config)
-    router_host = urlparse(context.config.router_base_url).hostname or "192.168.1.1"
+    router_host = (
+        urlparse(context.service.config.router_base_url).hostname or "192.168.1.1"
+    )
     try:
         actor = build_actor(
             args.actor,
@@ -63,6 +75,7 @@ def main() -> int:
             reason=args.reason,
             duration_minutes=args.minutes,
             until_end_of_day=args.rest_of_day,
+            device_keys=args.device,
         )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))

@@ -1,5 +1,7 @@
 # Configuración general del proyecto.
 # Las credenciales y secretos viven en .env (no en este archivo).
+# Los dispositivos y la configuración interactiva se administran desde la web y
+# se guardan en SQLite. Este archivo aporta los valores iniciales de respaldo.
 
 router:
   base_url: "https://192.168.1.1:8000"

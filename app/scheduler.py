@@ -13,7 +13,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Scheduler:
-    """Ejecuta expiraciones cada tick y el chequeo de dispositivos cada 30 min."""
+    """Ejecuta expiraciones cada tick y el chequeo según la configuración viva."""
 
     def __init__(
         self,
@@ -51,6 +51,12 @@ class Scheduler:
                 self.service.process_parental(current)
             except Exception:
                 LOGGER.exception("Error procesando reglas parentales.")
+
+            try:
+                if self.service.consume_immediate_check():
+                    next_check = current
+            except Exception:
+                LOGGER.exception("Error leyendo la solicitud de chequeo inmediato.")
 
             if current >= next_check:
                 try:

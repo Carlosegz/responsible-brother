@@ -132,6 +132,153 @@ class WebApiTests(unittest.TestCase):
             dashboard["mac_management"]["stats"]["total_changes"], 1
         )
 
+    def test_devices_crud_and_discovery_endpoints(self):
+        listed = self.client.get("/api/devices")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.get_json()["devices"]), 2)
+
+        created = self.client.post(
+            "/api/devices",
+            json={
+                "actor": "Ana",
+                "name": "Consola de juegos",
+                "mac": "AA:BB:CC:DD:EE:10",
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.get_json())
+        device = created.get_json()["device"]
+        self.assertEqual(device["name"], "Consola de juegos")
+        self.assertEqual(device["key"], "consola-de-juegos")
+
+        duplicate = self.client.post(
+            "/api/devices",
+            json={"actor": "Ana", "name": "Otra", "mac": "AA:BB:CC:DD:EE:10"},
+        )
+        self.assertEqual(duplicate.status_code, 400)
+
+        renamed = self.client.put(
+            f"/api/devices/{device['key']}",
+            json={"actor": "Ana", "name": "Consola principal"},
+        )
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.get_json()["device"]["name"], "Consola principal")
+
+        self.router.network_devices = [
+            NetworkDevice("Consola principal", "192.168.1.70", "AA:BB:CC:DD:EE:10"),
+            NetworkDevice("iPad de Ana", "192.168.1.50", "AA:BB:CC:DD:EE:11"),
+        ]
+        discovered = self.client.get("/api/devices/discover")
+        self.assertEqual(discovered.status_code, 200)
+        data = discovered.get_json()
+        item = next(
+            item for item in data["devices"] if item["mac"] == "AA:BB:CC:DD:EE:10"
+        )
+        self.assertTrue(item["already_added"])
+        self.assertEqual(item["device_key"], device["key"])
+
+        deleted = self.client.delete(
+            f"/api/devices/{device['key']}", json={"actor": "Ana"}
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.get_json())
+        self.assertNotIn(
+            device["key"], self.service.config.devices
+        )
+
+    def test_settings_endpoints(self):
+        loaded = self.client.get("/api/settings")
+        self.assertEqual(loaded.status_code, 200)
+        payload = loaded.get_json()["settings"]
+        self.assertIn("check_interval_minutes", payload["values"])
+        self.assertEqual(payload["readonly"]["web_port"], 8080)
+
+        updated = self.client.put(
+            "/api/settings",
+            json={
+                "actor": "Ana",
+                "values": {
+                    "check_interval_minutes": 7,
+                    "automation_dry_run": True,
+                },
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.get_json())
+        result = updated.get_json()
+        self.assertIn("check_interval_minutes", result["changed"])
+        self.assertEqual(result["settings"]["values"]["check_interval_minutes"], 7)
+        self.assertTrue(result["settings"]["values"]["automation_dry_run"])
+        self.assertEqual(self.service.config.check_interval_minutes, 7)
+
+        invalid = self.client.put(
+            "/api/settings",
+            json={"actor": "Ana", "values": {"web_port": 9999}},
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+        reset = self.client.delete("/api/settings", json={"actor": "Ana"})
+        self.assertEqual(reset.status_code, 200, reset.get_json())
+        self.assertEqual(
+            reset.get_json()["settings"]["values"]["check_interval_minutes"],
+            self.config.check_interval_minutes,
+        )
+        self.assertEqual(
+            self.service.config.check_interval_minutes,
+            self.config.check_interval_minutes,
+        )
+
+    def test_multi_device_block_and_unblock_endpoints(self):
+        actor = ActorContext(name="Ana", source="dashboard")
+        added = self.service.add_device(
+            actor, name="Consola", mac="AA:BB:CC:DD:EE:10", now=self.t0
+        )
+        blocked = self.client.post(
+            "/api/block-now",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet", added["key"]],
+                "duration_mode": "minutes",
+                "minutes": 15,
+            },
+        )
+        self.assertEqual(blocked.status_code, 200, blocked.get_json())
+        result = blocked.get_json()
+        self.assertEqual(len(result["block_ids"]), 2)
+        self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+
+        unblocked = self.client.post(
+            "/api/unblock",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet"],
+                "duration_mode": "minutes",
+                "minutes": 10,
+            },
+        )
+        self.assertEqual(unblocked.status_code, 200, unblocked.get_json())
+        self.assertEqual(len(unblocked.get_json()["block_ids"]), 1)
+        self.assertNotIn(self.service.config.devices["tablet"].mac_normalized, self.router.mac_auth_entries)
+        self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+
+    def test_parental_multi_device_endpoint(self):
+        response = self.client.post(
+            "/api/parental/rules",
+            json={
+                "actor": "Ana",
+                "device_keys": ["projector", "tablet"],
+                "name": "Noche",
+                "days": [0, 1, 2, 3, 4, 5, 6],
+                "start_minute": 0,
+                "end_minute": 1440,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        data = response.get_json()
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(len(data["rules"]), 2)
+        self.assertEqual(
+            {rule["device_key"] for rule in data["rules"]},
+            {"projector", "tablet"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

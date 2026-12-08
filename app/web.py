@@ -28,6 +28,7 @@ LOGGER = logging.getLogger(__name__)
 REASON_LABELS = {
     "auto_expiry": "Expiración programada",
     "manual": "Manual",
+    "db_error": "Error de base de datos",
     "rule_missing": "Regla faltante",
     "sin_motivo": "Sin motivo",
 }
@@ -71,6 +72,23 @@ def _require_actor(payload: dict[str, Any], config: AppConfig):
     if not name:
         raise ValueError("Debes indicar tu nombre para registrar la acción.")
     return _actor_from_request(name, config)
+
+
+def _parse_device_keys(payload: dict[str, Any]) -> list[str] | None:
+    raw = payload.get("device_keys")
+    if raw is None:
+        single = payload.get("device_key")
+        if single in (None, ""):
+            return None
+        return [str(single).strip()]
+    if isinstance(raw, str):
+        return [raw.strip()] if raw.strip() else None
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("device_keys debe ser una lista de dispositivos.")
+    keys = [str(item).strip() for item in raw if str(item).strip()]
+    if not keys:
+        raise ValueError("Selecciona al menos un dispositivo.")
+    return keys
 
 
 def _parse_duration(
@@ -148,14 +166,15 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
 
     @app.route("/")
     def dashboard() -> Any:
+        current = service.config
         return render_template(
             "index.html",
             pin_enabled=bool(config.dashboard_pin),
-            timezone=config.timezone_name,
-            check_interval_minutes=config.check_interval_minutes,
-            block_duration_hours=config.block_duration_hours,
-            block_duration_minutes=int(round(config.block_duration_hours * 60)),
-            devices=config.devices,
+            timezone=current.timezone_name,
+            check_interval_minutes=current.check_interval_minutes,
+            block_duration_hours=current.block_duration_hours,
+            block_duration_minutes=int(round(current.block_duration_hours * 60)),
+            devices=current.devices,
         )
 
     @app.route("/api/dashboard")
@@ -163,9 +182,10 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
         now = service.now_utc()
         status = service.get_status(now)
         database = service.db
+        current = service.config
 
         daily = database.daily_event_counts(
-            days=14, tz=config.timezone, now=now
+            days=14, tz=current.timezone, now=now
         )
         reasons = database.end_reason_counts(days=30, now=now)
         reasons["labels"] = [
@@ -183,7 +203,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
         ]
         counts = database.counts_summary()
         parental = service.get_parental_status(now)
-        mac_management = service.get_mac_management("tablet", now)
+        mac_management = service.get_mac_management(None, now)
 
         return jsonify(
             {
@@ -200,15 +220,15 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 "recent_blocks": recent_blocks,
                 "counts": counts,
                 "meta": {
-                    "timezone": config.timezone_name,
-                    "check_interval_minutes": config.check_interval_minutes,
-                    "block_duration_hours": config.block_duration_hours,
+                    "timezone": current.timezone_name,
+                    "check_interval_minutes": current.check_interval_minutes,
+                    "block_duration_hours": current.block_duration_hours,
                     "block_duration_minutes": int(
-                        round(config.block_duration_hours * 60)
+                        round(current.block_duration_hours * 60)
                     ),
-                    "target_device": config.target_device,
-                    "target_name": config.target.name,
-                    "target_mac": config.target.mac_normalized,
+                    "target_device": current.target_device,
+                    "target_name": current.target.name,
+                    "target_mac": current.target.mac_normalized,
                     "dashboard_pin_enabled": bool(config.dashboard_pin),
                 },
             }
@@ -261,13 +281,14 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             duration_minutes, until_end_of_day = _parse_duration(
                 payload, default_rest_of_day=False
             )
-            actor = _actor_from_request(actor_name, config)
+            device_keys = _parse_device_keys(payload)
+            actor = _actor_from_request(actor_name, service.config)
             result = service.manual_block(
                 actor,
                 reason=reason,
                 duration_minutes=duration_minutes,
                 until_end_of_day=until_end_of_day,
-                require_both_connected=True,
+                device_keys=device_keys,
             )
             LOGGER.info(
                 "Bloqueo manual desde dashboard por %s (%s / %s).",
@@ -321,12 +342,14 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             duration_minutes, until_end_of_day = _parse_duration(
                 payload, default_rest_of_day=True
             )
-            actor = _actor_from_request(actor_name, config)
+            device_keys = _parse_device_keys(payload)
+            actor = _actor_from_request(actor_name, service.config)
             result = service.unblock_for_day(
                 actor,
                 reason=reason,
                 duration_minutes=duration_minutes,
                 until_end_of_day=until_end_of_day,
+                device_keys=device_keys,
             )
             LOGGER.info(
                 "Desbloqueo manual desde dashboard por %s (%s / %s).",
@@ -364,7 +387,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_edit_block(block_id: int) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             raw_minutes = payload.get("minutes")
             minutes = None
             if raw_minutes not in (None, ""):
@@ -391,6 +414,122 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             return (
                 jsonify(
                     {"ok": False, "error": "Error inesperado al editar el bloqueo."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices", methods=["GET"])
+    def api_devices() -> Any:
+        return jsonify({"ok": True, "devices": service.list_devices()})
+
+    @app.route("/api/devices/discover")
+    def api_devices_discover() -> Any:
+        try:
+            result = service.discover_devices()
+            return jsonify({"ok": True, **result})
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router descubriendo dispositivos.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"No se pudo consultar el router: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado descubriendo dispositivos.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado buscando dispositivos."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices", methods=["POST"])
+    def api_devices_create() -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            device = service.add_device(
+                actor,
+                name=str(payload.get("name") or ""),
+                mac=str(payload.get("mac") or ""),
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "device": device,
+                    "message": f"Dispositivo {device['name']} agregado.",
+                }
+            )
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado agregando dispositivo.")
+            return (
+                jsonify({"ok": False, "error": "Error inesperado agregando dispositivo."}),
+                500,
+            )
+
+    @app.route("/api/devices/<device_key>", methods=["PUT"])
+    def api_devices_update(device_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            device = service.update_device(
+                actor,
+                device_key=device_key,
+                name=str(payload.get("name") or ""),
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "device": device,
+                    "message": f"Dispositivo {device['name']} actualizado.",
+                }
+            )
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado actualizando dispositivo.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando dispositivo."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices/<device_key>", methods=["DELETE"])
+    def api_devices_delete(device_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            return jsonify(service.delete_device(actor, device_key=device_key))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado eliminando dispositivo.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado eliminando dispositivo."}
+                ),
+                500,
+            )
+
+    @app.route("/api/devices/<device_key>/mac", methods=["GET"])
+    def api_device_mac_management(device_key: str) -> Any:
+        try:
+            result = service.get_mac_management(device_key)
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado leyendo el historial de MAC.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado leyendo el historial."}
                 ),
                 500,
             )
@@ -426,7 +565,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_update_device_mac(device_key: str) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             result = service.update_device_mac(
                 actor,
                 device_key=device_key,
@@ -462,17 +601,26 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_parental_create() -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
-            result = service.create_parental_rule(
+            actor = _require_actor(payload, service.config)
+            raw_devices = payload.get("device_keys")
+            if raw_devices is None:
+                raw_devices = [payload.get("device_key")]
+            if isinstance(raw_devices, str):
+                raw_devices = [raw_devices]
+            if not isinstance(raw_devices, (list, tuple)):
+                raise ValueError("device_keys debe ser una lista de dispositivos.")
+            rules = service.create_parental_rules(
                 actor,
-                device_key=str(payload.get("device_key") or ""),
+                device_keys=[str(key) for key in raw_devices if key],
                 name=str(payload.get("name") or ""),
                 days=payload.get("days") or [],
                 start_minute=payload.get("start_minute"),
                 end_minute=payload.get("end_minute"),
                 enabled=_as_bool(payload.get("enabled"), True),
             )
-            return jsonify({"ok": True, "rule": result})
+            return jsonify(
+                {"ok": True, "rule": rules[0], "rules": rules, "count": len(rules)}
+            )
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         except RouterError as exc:
@@ -499,7 +647,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_parental_update(rule_id: int) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             result = service.update_parental_rule(
                 actor,
                 rule_id,
@@ -537,7 +685,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_parental_delete(rule_id: int) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             return jsonify(service.delete_parental_rule(actor, rule_id))
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
@@ -565,7 +713,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     def api_parental_skip(rule_id: int) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             result = service.set_parental_skip(
                 actor,
                 rule_id,
@@ -595,11 +743,67 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 500,
             )
 
+    @app.route("/api/settings", methods=["GET"])
+    def api_settings() -> Any:
+        return jsonify({"ok": True, "settings": service.get_settings_payload()})
+
+    @app.route("/api/settings", methods=["DELETE"])
+    def api_settings_reset() -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            return jsonify(service.reset_settings(actor))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado restableciendo configuración.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "Error inesperado restableciendo configuración.",
+                    }
+                ),
+                500,
+            )
+
+    @app.route("/api/settings", methods=["PUT"])
+    def api_settings_update() -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            raw_values = payload.get("values")
+            if raw_values is None:
+                raw_values = {
+                    key: value
+                    for key, value in payload.items()
+                    if key not in {"actor"}
+                }
+            if not isinstance(raw_values, dict):
+                raise ValueError("Los valores de configuración deben ser un objeto.")
+            result = service.update_settings(actor, raw_values)
+            LOGGER.info(
+                "Configuración actualizada desde dashboard por %s (%s).",
+                actor.name,
+                actor.ip,
+            )
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except Exception:
+            LOGGER.exception("Error inesperado actualizando configuración.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado guardando configuración."}
+                ),
+                500,
+            )
+
     @app.route("/api/parental/rules/<int:rule_id>/enabled", methods=["POST"])
     def api_parental_enabled(rule_id: int) -> Any:
         payload = request.get_json(silent=True) or {}
         try:
-            actor = _require_actor(payload, config)
+            actor = _require_actor(payload, service.config)
             result = service.set_parental_rule_enabled(
                 actor,
                 rule_id,

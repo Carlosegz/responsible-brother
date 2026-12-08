@@ -5,9 +5,14 @@ const state = {
   lastLoadedAt: null,
   parental: null,
   mac: null,
+  macDeviceKey: null,
   macCandidates: null,
   selectedMac: null,
   ruleEditingId: null,
+  editingBlockId: null,
+  selectedDevices: new Set(),
+  settings: null,
+  discovery: null,
 };
 
 const EVENT_LABELS = {
@@ -16,6 +21,10 @@ const EVENT_LABELS = {
   manual_skip: "Excepción manual",
   block_edit: "Cambio de bloqueo",
   mac_change: "Cambio de MAC",
+  device_add: "Dispositivo agregado",
+  device_update: "Dispositivo editado",
+  device_delete: "Dispositivo eliminado",
+  settings_change: "Configuración",
 };
 
 const EVENT_BADGES = {
@@ -24,6 +33,10 @@ const EVENT_BADGES = {
   manual_skip: "badge--warning",
   block_edit: "badge--info",
   mac_change: "badge--info",
+  device_add: "badge--success",
+  device_update: "badge--info",
+  device_delete: "badge--warning",
+  settings_change: "badge--info",
 };
 
 const RULE_STATUS_LABELS = {
@@ -70,6 +83,7 @@ const TRIGGER_LABELS = {
   manual: "Manual",
   auto_expiry: "Expiración programada",
   edited_now: "Terminado manualmente",
+  db_error: "Error de base de datos",
   rule_updated: "Regla actualizada",
   rule_deleted: "Regla eliminada",
   disabled: "Deshabilitada",
@@ -85,6 +99,15 @@ const ACTOR_SOURCE_LABELS = {
   script: "Script",
   cli: "CLI",
 };
+
+const ACTOR_FIELDS = [
+  "parentalActor",
+  "macActor",
+  "ruleActor",
+  "devicesActor",
+  "deviceDialogActor",
+  "settingsActor",
+];
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => {
@@ -151,7 +174,52 @@ function toast(message, type = "success") {
   item.className = `toast toast--${type}`;
   item.textContent = message;
   stack.appendChild(item);
-  window.setTimeout(() => item.remove(), 6000);
+  window.setTimeout(() => item.remove(), 6500);
+}
+
+async function apiFetch(url, options = {}) {
+  const { headers: extraHeaders, ...rest } = options;
+  const response = await fetch(url, {
+    cache: "no-store",
+    ...rest,
+    headers: { Accept: "application/json", ...(extraHeaders || {}) },
+  });
+  if (response.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Sesión expirada.");
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/* ------------------------------------------------------------------ */
+/* Estado y resumen                                                   */
+/* ------------------------------------------------------------------ */
+function currentDevices() {
+  return Object.values(state.data?.status?.devices || {});
+}
+
+function deviceByKey(key) {
+  return currentDevices().find((device) => device.key === key) || null;
+}
+
+function deviceName(key) {
+  return deviceByKey(key)?.name || key || "—";
+}
+
+function normalizedMac(value) {
+  return String(value || "").toUpperCase();
+}
+
+function activeBlockForDevice(device) {
+  if (!device) return null;
+  const mac = normalizedMac(device.mac);
+  return (state.data?.status?.active_blocks || []).find(
+    (block) => normalizedMac(block.mac) === mac
+  );
 }
 
 function renderStatus(status, data) {
@@ -178,50 +246,64 @@ function renderStatus(status, data) {
     setBadge("bothBadge", "Sin datos", "badge--neutral");
   }
 
-  const active = status.active_block;
-  const openBlockBtn = document.getElementById("openBlockBtn");
-  const blockActions = document.getElementById("blockActions");
-  if (blockActions) blockActions.hidden = !active;
-  if (active) {
-    setText("activeBlock", `${active.device_name || "Proyector"} bloqueado`);
-    setText("blockDetail", `Fin previsto: ${active.planned_end_at_local || "—"}`);
-    setText("blockRemaining", formatRemaining(active.remaining_seconds));
-    setBadge("blockBadge", "Activo", "badge--danger");
-    if (openBlockBtn) {
-      openBlockBtn.disabled = true;
-      openBlockBtn.title = "Ya existe un bloqueo activo.";
-    }
+  const activeBlocks = status.active_blocks || (status.active_block ? [status.active_block] : []);
+  if (activeBlocks.length) {
+    setText(
+      "activeBlock",
+      `${activeBlocks.length} dispositivo${activeBlocks.length === 1 ? "" : "s"} bloqueado${
+        activeBlocks.length === 1 ? "" : "s"
+      }`
+    );
+    setText(
+      "blockDetail",
+      activeBlocks
+        .map((block) => `${block.device_name || "Dispositivo"}: ${shortDate(block.planned_end_at_local)}`)
+        .join(" · ")
+    );
+    const soonest = activeBlocks
+      .slice()
+      .sort((a, b) => Number(a.remaining_seconds) - Number(b.remaining_seconds))[0];
+    setText("blockRemaining", formatRemaining(soonest?.remaining_seconds || 0));
+    setBadge("blockBadge", String(activeBlocks.length), "badge--danger");
+    renderActiveBlocks(activeBlocks);
   } else {
     setText("activeBlock", "Sin bloqueo");
     setText("blockDetail", "No hay ningún bloqueo de MAC activo.");
     setText("blockRemaining", "");
-    setBadge("blockBadge", "No", "badge--neutral");
-    if (openBlockBtn) {
-      openBlockBtn.disabled = false;
-      openBlockBtn.title = "";
-    }
+    setBadge("blockBadge", "0", "badge--neutral");
+    renderActiveBlocks([]);
   }
 
-  const suppression = status.suppression;
-  if (suppression) {
+  const suppressions = status.suppressions || (status.suppression ? [status.suppression] : []);
+  if (suppressions.length) {
     setText("suppressionStatus", "Automatización pausada");
     setText(
       "suppressionDetail",
-      `No se bloqueará automáticamente hasta ${suppression.suppress_until_local}.`
+      suppressions
+        .map(
+          (item) =>
+            `${item.device_name || "Todos"}: hasta ${shortDate(item.suppress_until_local)}`
+        )
+        .join(" · ")
     );
     setText(
       "suppressionActor",
-      `Por ${suppression.actor_name || "—"} · ${suppression.created_at_local || ""}`
+      `Por ${suppressions[0].actor_name || "—"} · ${suppressions[0].created_at_local || ""}`
     );
-    setBadge("suppressionBadge", "Activa", "badge--warning");
+    setBadge("suppressionBadge", String(suppressions.length), "badge--warning");
   } else {
     setText("suppressionStatus", "Sin excepción");
     setText("suppressionDetail", "La automatización sigue activa con normalidad.");
     setText("suppressionActor", "");
-    setBadge("suppressionBadge", "No", "badge--neutral");
+    setBadge("suppressionBadge", "0", "badge--neutral");
   }
 
   const devices = Object.values(status.devices || {});
+  const parentalActive = new Set(
+    (data.parental?.rules || [])
+      .filter((rule) => rule.active_now)
+      .map((rule) => rule.device_key)
+  );
   const grid = document.getElementById("deviceGrid");
   if (grid) {
     grid.innerHTML = devices
@@ -233,16 +315,27 @@ function renderStatus(status, data) {
           : unknown
           ? "device"
           : "device device--offline";
-        const stateLabel = online ? "Conectado" : unknown ? "Sin datos" : "Desconectado";
+        const connectionLabel = online ? "Conectado" : unknown ? "Sin datos" : "Desconectado";
+        const stateLabel =
+          device.blocked
+            ? "Bloqueado"
+            : parentalActive.has(device.key)
+            ? "Parental"
+            : connectionLabel;
         const icon = device.key === "projector" ? "▣" : "▤";
         const metaParts = [device.mac];
         if (device.ip) metaParts.push(device.ip);
         if (device.band) metaParts.push(device.band);
+        const blockBadge = device.blocked
+          ? '<span class="badge badge--danger badge--table">Bloqueado</span>'
+          : parentalActive.has(device.key)
+          ? '<span class="badge badge--info badge--table">Parental</span>'
+          : "";
         return `
           <div class="${className}">
             <div class="device__icon" aria-hidden="true">${icon}</div>
             <div class="device__body">
-              <div class="device__name">${escapeHtml(device.name)}</div>
+              <div class="device__name">${escapeHtml(device.name)} ${blockBadge}</div>
               <div class="device__meta">${escapeHtml(metaParts.join(" · "))}</div>
             </div>
             <div class="device__state">${stateLabel}</div>
@@ -254,7 +347,7 @@ function renderStatus(status, data) {
 
   setBadge(
     "targetBadge",
-    `Objetivo: ${status.automation?.target_name || "—"}`,
+    `Objetivo automático: ${status.automation?.target_name || "—"}`,
     "badge--info"
   );
 
@@ -290,6 +383,40 @@ function renderStatus(status, data) {
   );
 }
 
+function renderActiveBlocks(blocks) {
+  const container = document.getElementById("activeBlocksList");
+  if (!container) return;
+  if (!blocks.length) {
+    container.innerHTML = "";
+    return;
+  }
+  container.innerHTML = blocks
+    .map(
+      (block) => `
+        <div class="active-block-row">
+          <div class="active-block-row__body">
+            <strong>${escapeHtml(block.device_name || "Dispositivo")}</strong>
+            <small>Fin: ${escapeHtml(shortDate(block.planned_end_at_local))} · ${escapeHtml(
+        formatRemaining(block.remaining_seconds)
+      )}</small>
+          </div>
+          <div class="active-block-row__actions">
+            <button class="button button--ghost" type="button"
+              data-block-edit="${block.id}" data-mode="minutes">Acotar</button>
+            <button class="button button--ghost" type="button"
+              data-block-edit="${block.id}" data-mode="datetime">Programar</button>
+            <button class="button button--ghost" type="button"
+              data-block-edit="${block.id}" data-mode="now">Terminar</button>
+          </div>
+        </div>
+      `
+    )
+    .join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Gráficos                                                           */
+/* ------------------------------------------------------------------ */
 function chartColors() {
   return {
     block: "#f04438",
@@ -447,7 +574,8 @@ function renderBlocks(blocks) {
           <td>${statusBadge}</td>
           <td>
             <div class="cell-stack">
-              <span>${escapeHtml(TRIGGER_LABELS[block.trigger] || block.trigger)}</span>
+              <span>${escapeHtml(block.device_name || "—")}</span>
+              <small>${escapeHtml(TRIGGER_LABELS[block.trigger] || block.trigger)}</small>
               ${reason}
             </div>
           </td>
@@ -570,6 +698,9 @@ function renderMacChart(chart) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Control parental                                                   */
+/* ------------------------------------------------------------------ */
 function ruleDaysText(days) {
   if (!days || !days.length) return "Sin días";
   return days.map((day) => DAY_LABELS[Number(day)] || "?").join(", ");
@@ -582,7 +713,7 @@ function renderParental(data) {
   setText("parentalActiveCount", String(stats.active_now_count ?? 0));
   setText("parentalSkippedCount", String(stats.skipped_today_count ?? 0));
   const blockedNames = (stats.blocked_devices || [])
-    .map((key) => state.data?.status?.devices?.[key]?.name || key)
+    .map((key) => deviceName(key))
     .join(", ");
   setText("parentalBlockedDevices", blockedNames || "—");
 
@@ -662,17 +793,440 @@ function renderParental(data) {
   renderParentalChart(data?.chart);
 }
 
+/* ------------------------------------------------------------------ */
+/* Dispositivos                                                       */
+/* ------------------------------------------------------------------ */
+function syncMacDeviceSelect(devices) {
+  const select = document.getElementById("macDeviceSelect");
+  if (!select) return;
+  const keys = devices.map((device) => device.key);
+  if (!keys.length) {
+    select.innerHTML = "";
+    return;
+  }
+  if (select.dataset.keys !== keys.join("|")) {
+    select.innerHTML = devices
+      .map(
+        (device) =>
+          `<option value="${escapeHtml(device.key)}">${escapeHtml(device.name)}</option>`
+      )
+      .join("");
+    select.dataset.keys = keys.join("|");
+  }
+  if (!state.macDeviceKey || !keys.includes(state.macDeviceKey)) {
+    state.macDeviceKey = keys.includes("tablet") ? "tablet" : keys[0];
+  }
+  select.value = state.macDeviceKey;
+}
+
+function renderDevicesTab(data) {
+  const devices = Object.values(data.status?.devices || {});
+  const rules = data.parental?.rules || [];
+  const activeBlocks = data.status?.active_blocks || [];
+  const blockedMacs = new Set(activeBlocks.map((block) => normalizedMac(block.mac)));
+
+  setText("deviceTotal", String(devices.length));
+  setText("deviceOnline", String(devices.filter((device) => device.connected).length));
+  setText("deviceBlocked", String(devices.filter((device) => blockedMacs.has(normalizedMac(device.mac))).length));
+  setText("deviceRuleCount", String(rules.length));
+
+  state.selectedDevices = new Set(
+    [...state.selectedDevices].filter((key) => devices.some((device) => device.key === key))
+  );
+
+  const body = document.getElementById("devicesBody");
+  if (body) {
+    if (!devices.length) {
+      body.innerHTML =
+        '<tr><td colspan="7" class="empty">No hay dispositivos registrados.</td></tr>';
+    } else {
+      body.innerHTML = devices
+        .map((device) => {
+          const active = activeBlockForDevice(device);
+          const ruleCount = rules.filter((rule) => rule.device_key === device.key).length;
+          const online = device.connected === true;
+          const unknown = device.connected === null || device.connected === undefined;
+          const activeParental = rules.some(
+            (rule) => rule.device_key === device.key && rule.active_now
+          );
+          const connection = online
+            ? '<span class="badge badge--success badge--table">Conectado</span>'
+            : unknown
+            ? '<span class="badge badge--neutral badge--table">Sin datos</span>'
+            : '<span class="badge badge--warning badge--table">Desconectado</span>';
+          const block = active
+            ? `<span class="badge badge--danger badge--table" title="Hasta ${escapeHtml(
+                active.planned_end_at_local || ""
+              )}">Bloqueado</span>`
+            : activeParental
+            ? '<span class="badge badge--info badge--table">Parental</span>'
+            : '<span class="badge badge--neutral badge--table">Libre</span>';
+          return `
+            <tr>
+              <td class="cell-check">
+                <input type="checkbox" data-device-select="${escapeHtml(device.key)}"
+                  ${state.selectedDevices.has(device.key) ? "checked" : ""}
+                  aria-label="Seleccionar ${escapeHtml(device.name)}">
+              </td>
+              <td>
+                <div class="cell-stack">
+                  <strong>${escapeHtml(device.name)}</strong>
+                  <small>${escapeHtml(device.key)}</small>
+                </div>
+              </td>
+              <td><code>${escapeHtml(device.mac)}</code></td>
+              <td>${connection}</td>
+              <td>${ruleCount}</td>
+              <td>${block}</td>
+              <td>
+                <div class="row-actions">
+                  ${
+                    active
+                      ? `<button class="button button--ghost" type="button" data-device-unblock="${escapeHtml(
+                          device.key
+                        )}">Desbloquear</button>`
+                      : `<button class="button button--ghost" type="button" data-device-block="${escapeHtml(
+                          device.key
+                        )}">Bloquear</button>`
+                  }
+                  <button class="button button--ghost" type="button" data-device-rule="${escapeHtml(
+                    device.key
+                  )}">Regla</button>
+                  <button class="button button--ghost" type="button" data-device-mac="${escapeHtml(
+                    device.key
+                  )}">MAC</button>
+                  <button class="button button--ghost" type="button" data-device-edit="${escapeHtml(
+                    device.key
+                  )}">Editar</button>
+                  <button class="button button--ghost" type="button" data-device-delete="${escapeHtml(
+                    device.key
+                  )}">Eliminar</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  const selectAll = document.getElementById("deviceSelectAll");
+  if (selectAll) {
+    selectAll.checked =
+      devices.length > 0 && state.selectedDevices.size === devices.length;
+    selectAll.indeterminate =
+      state.selectedDevices.size > 0 && state.selectedDevices.size < devices.length;
+  }
+  const hasSelection = state.selectedDevices.size > 0;
+  [
+    "blockSelectedDevicesBtn",
+    "unblockSelectedDevicesBtn",
+    "parentalSelectedDevicesBtn",
+  ].forEach((id) => {
+    const button = document.getElementById(id);
+    if (button) button.disabled = !hasSelection;
+  });
+  syncMacDeviceSelect(devices);
+}
+
+function selectedDeviceKeys() {
+  return [...state.selectedDevices];
+}
+
+function requireSelectedDevices() {
+  const keys = selectedDeviceKeys();
+  if (!keys.length) {
+    toast("Selecciona al menos un dispositivo en la tabla.", "error");
+    return null;
+  }
+  return keys;
+}
+
+/* ------------------------------------------------------------------ */
+/* Diálogos genéricos de dispositivos                                 */
+/* ------------------------------------------------------------------ */
+function deviceCheckHtml(device, { checked = false, disabled = false, extra = "" } = {}) {
+  return `
+    <label class="device-check${disabled ? " device-check--disabled" : ""}">
+      <input type="checkbox" name="deviceCheck" value="${escapeHtml(device.key)}"
+        ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+      <span class="device-check__body">
+        <strong>${escapeHtml(device.name)}</strong>
+        <small>${escapeHtml(device.mac)}${extra ? ` · ${escapeHtml(extra)}` : ""}</small>
+      </span>
+    </label>
+  `;
+}
+
+function renderDeviceCheckGrid(containerId, { selected = [], only = "all" } = {}) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const selectedSet = new Set(selected);
+  const devices = currentDevices();
+  const rows = devices
+    .filter((device) => {
+      if (only === "free") return !activeBlockForDevice(device);
+      if (only === "active") return Boolean(activeBlockForDevice(device));
+      return true;
+    })
+    .map((device) => {
+      const block = activeBlockForDevice(device);
+      const disabled = only === "all" && containerId === "blockDeviceGrid" && Boolean(block);
+      const extraParts = [];
+      if (device.connected === true) extraParts.push("Conectado");
+      else if (device.connected === false) extraParts.push("Desconectado");
+      if (block) extraParts.push("Ya bloqueado");
+      return deviceCheckHtml(device, {
+        checked: selectedSet.has(device.key),
+        disabled,
+        extra: extraParts.join(" · "),
+      });
+    });
+  container.innerHTML =
+    rows.join("") || '<p class="empty">No hay dispositivos para esta selección.</p>';
+}
+
+function getCheckedDeviceKeys(containerId) {
+  const container = document.getElementById(containerId);
+  if (!container) return [];
+  return [...container.querySelectorAll('input[type="checkbox"]:checked:not(:disabled)')].map(
+    (input) => input.value
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Descubrimiento y CRUD de dispositivos                              */
+/* ------------------------------------------------------------------ */
+function openDeviceDialog(deviceKey = null) {
+  const device = deviceKey ? deviceByKey(deviceKey) : null;
+  setText("deviceDialogTitle", device ? "Editar dispositivo" : "Agregar dispositivo");
+  const keyField = document.getElementById("deviceEditKey");
+  if (keyField) keyField.value = device ? device.key : "";
+  const name = document.getElementById("deviceName");
+  if (name) name.value = device ? device.name : "";
+  const mac = document.getElementById("deviceMac");
+  if (mac) {
+    mac.value = device ? device.mac : "";
+    mac.disabled = Boolean(device);
+  }
+  setText(
+    "deviceEditHint",
+    device
+      ? "La MAC se cambia desde “MAC e historial” para conservar el registro de cambios."
+      : "La MAC se guarda en la base de dispositivos. También puedes agregarla desde el descubrimiento del router."
+  );
+  setActorField("deviceDialogActor", getSavedActor());
+  const saveButton = document.getElementById("saveDeviceBtn");
+  if (saveButton) {
+    saveButton.textContent = device ? "Guardar cambios" : "Agregar dispositivo";
+  }
+  setDialogOpen("deviceDialog", true);
+  window.setTimeout(() => document.getElementById("deviceName")?.focus(), 60);
+}
+
+async function submitDevice(event) {
+  event.preventDefault();
+  const actor = (document.getElementById("deviceDialogActor")?.value || "").trim();
+  const name = (document.getElementById("deviceName")?.value || "").trim();
+  const mac = (document.getElementById("deviceMac")?.value || "").trim();
+  const editKey = document.getElementById("deviceEditKey")?.value || "";
+  if (!actor) {
+    toast("Debes indicar tu nombre para auditar el cambio.", "error");
+    return;
+  }
+  if (!name) {
+    toast("El nombre del dispositivo no puede estar vacío.", "error");
+    return;
+  }
+  if (!editKey && !mac) {
+    toast("Indica la dirección MAC del dispositivo.", "error");
+    return;
+  }
+  const button = document.getElementById("saveDeviceBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Guardando…";
+  }
+  try {
+    const data = await apiFetch(
+      editKey ? `/api/devices/${encodeURIComponent(editKey)}` : "/api/devices",
+      {
+        method: editKey ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(editKey ? { actor, name } : { actor, name, mac }),
+      }
+    );
+    rememberSectionActor("deviceDialogActor");
+    setDialogOpen("deviceDialog", false);
+    toast(data.message || "Dispositivo guardado.", "success");
+    await loadDashboard();
+    await loadSettings();
+    if (state.discovery) await loadDiscovery();
+  } catch (error) {
+    toast(`No se pudo guardar el dispositivo: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = editKey ? "Guardar cambios" : "Agregar dispositivo";
+    }
+  }
+}
+
+async function deleteDevice(deviceKey) {
+  const device = deviceByKey(deviceKey);
+  const actor = getSectionActor("devicesActor");
+  if (!actor) {
+    toast("Escribe tu nombre en la pestaña Dispositivos para eliminar.", "error");
+    return;
+  }
+  if (
+    !window.confirm(
+      `¿Eliminar ${device?.name || deviceKey} del registro? Las reglas y el historial no se borran automáticamente.`
+    )
+  ) {
+    return;
+  }
+  try {
+    const data = await apiFetch(`/api/devices/${encodeURIComponent(deviceKey)}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor }),
+    });
+    rememberSectionActor("devicesActor");
+    toast(data.message || "Dispositivo eliminado.", "success");
+    state.selectedDevices.delete(deviceKey);
+    await loadDashboard();
+    await loadSettings();
+    if (state.discovery) await loadDiscovery();
+  } catch (error) {
+    toast(`No se pudo eliminar el dispositivo: ${error.message}`, "error");
+  }
+}
+
+function openDiscoverDialog() {
+  setDialogOpen("discoverDialog", true);
+  loadDiscovery();
+}
+
+async function loadDiscovery() {
+  const container = document.getElementById("discoverResults");
+  if (container) {
+    container.innerHTML = '<p class="empty">Consultando el router…</p>';
+  }
+  try {
+    const data = await apiFetch("/api/devices/discover");
+    state.discovery = data;
+    renderDiscovery();
+  } catch (error) {
+    if (container) {
+      container.innerHTML = `<p class="empty">No se pudo consultar: ${escapeHtml(
+        error.message
+      )}</p>`;
+    }
+    toast(`No se pudo buscar dispositivos: ${error.message}`, "error");
+  }
+}
+
+function renderDiscovery() {
+  const container = document.getElementById("discoverResults");
+  if (!container) return;
+  const data = state.discovery;
+  if (!data) {
+    container.innerHTML = '<p class="empty">Sin búsqueda realizada.</p>';
+    return;
+  }
+  const filter = (document.getElementById("discoverSearch")?.value || "")
+    .trim()
+    .toLowerCase();
+  const matches = (item) =>
+    !filter ||
+    [item.name, item.ip, item.mac, item.registered_name]
+      .filter(Boolean)
+      .some((value) => String(value).toLowerCase().includes(filter));
+
+  const itemHtml = (item) => `
+    <div class="candidate discover-item">
+      <span class="candidate__body">
+        <strong>${escapeHtml(item.name || item.mac)}</strong>
+        <small>${escapeHtml(item.ip || "Sin IP")} · ${
+    item.connected ? "Conectado" : "No conectado"
+  }${item.band ? ` · ${escapeHtml(item.band)}` : ""}</small>
+      </span>
+      <code class="candidate__mac">${escapeHtml(item.mac)}</code>
+      ${
+        item.already_added
+          ? `<span class="badge badge--neutral badge--table">Ya registrado como ${escapeHtml(
+              item.registered_name || item.device_key
+            )}</span>`
+          : `<button class="button button--primary" type="button"
+              data-discover-add="${escapeHtml(item.mac)}"
+              data-discover-name="${escapeHtml(item.name || item.mac)}">Agregar</button>`
+      }
+    </div>
+  `;
+
+  const connected = (data.connected || []).filter(matches);
+  const network = (data.network || []).filter(matches);
+  const parts = [];
+  if (connected.length) {
+    parts.push('<p class="discover-title">Conectados ahora</p>');
+    parts.push(connected.map(itemHtml).join(""));
+  }
+  if (network.length) {
+    parts.push('<p class="discover-title">Otros equipos del mapa de red</p>');
+    parts.push(network.map(itemHtml).join(""));
+  }
+  container.innerHTML =
+    parts.join("") ||
+    '<p class="empty">No se encontraron equipos con ese filtro.</p>';
+}
+
+async function addDiscoveredDevice(button) {
+  const actor = getSectionActor("devicesActor");
+  if (!actor) {
+    toast("Escribe tu nombre en la pestaña Dispositivos para agregar equipos.", "error");
+    document.getElementById("devicesActor")?.focus();
+    return;
+  }
+  const mac = button.dataset.discoverAdd;
+  const name = button.dataset.discoverName;
+  button.disabled = true;
+  button.textContent = "Agregando…";
+  try {
+    const data = await apiFetch("/api/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor, name, mac }),
+    });
+    rememberSectionActor("devicesActor");
+    toast(data.message || "Dispositivo agregado.", "success");
+    await loadDiscovery();
+    await loadDashboard();
+    await loadSettings();
+  } catch (error) {
+    toast(`No se pudo agregar: ${error.message}`, "error");
+    button.disabled = false;
+    button.textContent = "Agregar";
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* MAC e historial                                                    */
+/* ------------------------------------------------------------------ */
 function renderMacManagement(data) {
   state.mac = data || {};
   if (!data) return;
+  state.macDeviceKey = data.device_key;
+  const select = document.getElementById("macDeviceSelect");
+  if (select) select.value = data.device_key;
   const stats = data.stats || {};
-  setText("macDeviceName", data.device_name || "Tablet");
+  setText("macDeviceName", data.device_name || "Dispositivo");
   setText("macCurrent", `MAC actual: ${data.current_mac || "—"}`);
   setText(
     "macConfigHint",
     data.has_override
       ? `Valor inicial en config.yaml: ${data.config_mac || "—"}`
-      : "Usando la MAC de config.yaml."
+      : "Origen: registro inicial de dispositivos."
   );
   const badge = document.getElementById("macDeviceBadge");
   if (badge) {
@@ -702,16 +1256,16 @@ function renderMacManagement(data) {
       : "Último cambio: —"
   );
   if (data.connected === true) {
-    setText("macDetectTitle", "Tablet conectada");
+    setText("macDetectTitle", "Dispositivo conectado");
     setText(
       "macDetectText",
-      "La detección se usa cuando la tablet está desconectada. Si cambió su MAC, desconéctala y vuelve a buscar."
+      "La detección se usa cuando el equipo está desconectado. Si cambió su MAC, desconéctalo y vuelve a buscar."
     );
   } else {
-    setText("macDetectTitle", "Buscar “iPad”");
+    setText("macDetectTitle", "Buscar MAC nueva");
     setText(
       "macDetectText",
-      "Consulta el mapa de red del router y muestra los equipos cuyo nombre contiene “ipad”."
+      "Consulta el mapa de red del router y muestra equipos cuyo nombre coincida con el dispositivo o contenga “ipad”."
     );
   }
 
@@ -739,6 +1293,413 @@ function renderMacManagement(data) {
   renderMacChart(data.chart);
 }
 
+async function loadMacManagement(deviceKey, { silent = false } = {}) {
+  if (!deviceKey) return;
+  try {
+    const data = await apiFetch(`/api/devices/${encodeURIComponent(deviceKey)}/mac`);
+    renderMacManagement(data);
+  } catch (error) {
+    if (!silent) toast(`No se pudo cargar el historial: ${error.message}`, "error");
+  }
+}
+
+function renderMacCandidates(data) {
+  const container = document.getElementById("macCandidates");
+  const hint = document.getElementById("macCandidatesHint");
+  const apply = document.getElementById("applyMacBtn");
+  state.macCandidates = data || null;
+  state.selectedMac = null;
+  if (apply) apply.disabled = true;
+  if (!container) return;
+
+  if (!data) {
+    container.innerHTML = '<p class="empty">Sin búsqueda realizada.</p>';
+    if (hint) hint.textContent = "Pulsa “Buscar MAC en el router” para consultar el mapa de red.";
+    return;
+  }
+  if (data.connected) {
+    container.innerHTML = `<p class="empty">${escapeHtml(
+      data.device_name
+    )} está conectado con su MAC actual. Desconéctalo para buscar una MAC nueva.</p>`;
+    if (hint) hint.textContent = "El dispositivo aparece conectado; no se consultó el mapa de red.";
+    return;
+  }
+
+  const candidates = data.candidates || [];
+  const others = (data.devices || []).filter(
+    (device) =>
+      !device.is_current &&
+      !candidates.some((candidate) => candidate.mac === device.mac)
+  );
+  const parts = [];
+  if (candidates.length) {
+    parts.push(
+      candidates
+        .map(
+          (candidate) => `
+            <label class="candidate">
+              <input type="radio" name="macCandidate" value="${escapeHtml(candidate.mac)}"
+                data-name="${escapeHtml(candidate.name)}" data-ip="${escapeHtml(candidate.ip || "")}">
+              <span class="candidate__body">
+                <strong>${escapeHtml(candidate.name)}</strong>
+                <small>${escapeHtml(candidate.ip || "Sin IP")} · coincide con el nombre</small>
+              </span>
+              <code class="candidate__mac">${escapeHtml(candidate.mac)}</code>
+            </label>
+          `
+        )
+        .join("")
+    );
+  } else {
+    parts.push(
+      '<p class="empty">No se encontró ningún equipo con un nombre parecido. Puedes abrir “Otros dispositivos”.</p>'
+    );
+  }
+  if (others.length) {
+    parts.push(`
+      <details class="candidate-others">
+        <summary>Ver otros dispositivos detectados (${others.length})</summary>
+        <div class="candidate-list">
+          ${others
+            .map(
+              (device) => `
+                <label class="candidate">
+                  <input type="radio" name="macCandidate" value="${escapeHtml(device.mac)}"
+                    data-name="${escapeHtml(device.name)}" data-ip="${escapeHtml(device.ip || "")}">
+                  <span class="candidate__body">
+                    <strong>${escapeHtml(device.name)}</strong>
+                    <small>${escapeHtml(device.ip || "Sin IP")}${
+                device.registered_as
+                  ? ` · ya registrado como ${escapeHtml(device.registered_as)}`
+                  : ""
+              }</small>
+                  </span>
+                  <code class="candidate__mac">${escapeHtml(device.mac)}</code>
+                </label>
+              `
+            )
+            .join("")}
+        </div>
+      </details>
+    `);
+  }
+  container.innerHTML = parts.join("");
+  if (hint) {
+    hint.textContent = candidates.length
+      ? `Se encontraron ${candidates.length} candidato(s). Selecciona uno y confirma.`
+      : "No hubo coincidencias por nombre. Puedes abrir “Otros dispositivos”.";
+  }
+}
+
+async function findMacCandidates() {
+  const deviceKey = state.macDeviceKey || document.getElementById("macDeviceSelect")?.value;
+  if (!deviceKey) {
+    toast("Selecciona un dispositivo.", "error");
+    return;
+  }
+  const actor = (document.getElementById("macActor")?.value || "").trim();
+  if (actor) rememberSectionActor("macActor");
+  const button = document.getElementById("findMacBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Buscando…";
+  }
+  try {
+    const data = await apiFetch(
+      `/api/devices/${encodeURIComponent(deviceKey)}/mac-candidates`
+    );
+    renderMacCandidates(data);
+    toast(
+      data.connected
+        ? "El dispositivo está conectado; desconéctalo para buscar otra MAC."
+        : "Búsqueda completada.",
+      data.connected ? "error" : "success"
+    );
+  } catch (error) {
+    toast(`No se pudo buscar la MAC: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Buscar MAC en el router";
+    }
+  }
+}
+
+async function applySelectedMac() {
+  const selected = document.querySelector('input[name="macCandidate"]:checked');
+  if (!selected) {
+    toast("Selecciona un candidato de la lista.", "error");
+    return;
+  }
+  const deviceKey = state.macDeviceKey;
+  if (!deviceKey) {
+    toast("Selecciona un dispositivo.", "error");
+    return;
+  }
+  const actor = (document.getElementById("macActor")?.value || "").trim();
+  if (!actor) {
+    toast("Escribe tu nombre para confirmar el cambio de MAC.", "error");
+    return;
+  }
+  const current = state.mac?.current_mac || "—";
+  const chosen = selected.value;
+  if (!window.confirm(`¿Actualizar la MAC de ${deviceName(deviceKey)} de ${current} a ${chosen}?`)) {
+    return;
+  }
+  const button = document.getElementById("applyMacBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Actualizando…";
+  }
+  try {
+    const data = await apiFetch(`/api/devices/${encodeURIComponent(deviceKey)}/mac`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor,
+        mac: chosen,
+        detected_name: selected.dataset.name || null,
+        detected_ip: selected.dataset.ip || null,
+        reason: "Detección manual desde el mapa de red",
+      }),
+    });
+    rememberSectionActor("macActor");
+    toast(data.message || "MAC actualizada.", "success");
+    state.macCandidates = null;
+    state.selectedMac = null;
+    renderMacCandidates(null);
+    await loadDashboard();
+    await loadMacManagement(deviceKey, { silent: true });
+  } catch (error) {
+    toast(`No se pudo actualizar la MAC: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = !document.querySelector('input[name="macCandidate"]:checked');
+      button.textContent = "Confirmar nueva MAC";
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Configuración                                                      */
+/* ------------------------------------------------------------------ */
+function renderSettings(settings) {
+  state.settings = settings || null;
+  if (!settings) return;
+  const values = settings.values || {};
+  const setChecked = (id, checked) => {
+    const field = document.getElementById(id);
+    if (field) field.checked = Boolean(checked);
+  };
+  const setValue = (id, value) => {
+    const field = document.getElementById(id);
+    if (field) field.value = value ?? "";
+  };
+
+  setChecked("settingsAutomationEnabled", values.automation_enabled);
+  setChecked("settingsDryRun", values.automation_dry_run);
+  setValue("settingsInterval", values.check_interval_minutes);
+  setValue("settingsDuration", values.block_duration_hours);
+  setValue("settingsTimezone", values.timezone);
+  setValue("settingsRouterUrl", values.router_base_url);
+  setValue("settingsRouterTimeout", values.router_timeout_seconds);
+  setChecked("settingsRouterVerify", values.router_verify_tls);
+
+  const ssid = document.getElementById("settingsSsid");
+  if (ssid) ssid.value = String(values.mac_auth_ssid_index ?? 0);
+
+  const devices = settings.devices || [];
+  const target = document.getElementById("settingsTarget");
+  if (target) {
+    target.innerHTML = devices
+      .map(
+        (device) =>
+          `<option value="${escapeHtml(device.key)}">${escapeHtml(device.name)}</option>`
+      )
+      .join("");
+    target.value = values.target_device;
+  }
+
+  const monitored = document.getElementById("settingsMonitored");
+  if (monitored) {
+    const selected = new Set(values.monitored_devices || []);
+    monitored.innerHTML = devices
+      .map(
+        (device) => `
+          <label class="device-check">
+            <input type="checkbox" name="settingsMonitoredCheck" value="${escapeHtml(
+              device.key
+            )}" ${selected.has(device.key) ? "checked" : ""}>
+            <span class="device-check__body">
+              <strong>${escapeHtml(device.name)}</strong>
+              <small>${escapeHtml(device.mac)}</small>
+            </span>
+          </label>
+        `
+      )
+      .join("");
+  }
+
+  const readonly = settings.readonly || {};
+  const labels = {
+    web_host: "Host web",
+    web_port: "Puerto web",
+    database_path: "Base de datos SQLite",
+    log_path: "Archivo de logs",
+    log_level: "Nivel de logs",
+    dashboard_pin_enabled: "PIN del dashboard",
+    router_password_configured: "Contraseña del router",
+  };
+  const dl = document.getElementById("settingsReadonly");
+  if (dl) {
+    dl.innerHTML = Object.entries(labels)
+      .map(([key, label]) => {
+        let value = readonly[key];
+        if (typeof value === "boolean") value = value ? "Configurado" : "No configurado";
+        return `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value ?? "—")}</dd></div>`;
+      })
+      .join("");
+  }
+  setText(
+    "settingsStatus",
+    settings.meta?.using_sqlite_overrides
+      ? "Usando overrides guardados en SQLite."
+      : "Usando los valores iniciales de config.yaml."
+  );
+}
+
+async function loadSettings() {
+  try {
+    const data = await apiFetch("/api/settings");
+    renderSettings(data.settings);
+  } catch (error) {
+    toast(`No se pudo cargar la configuración: ${error.message}`, "error");
+  }
+}
+
+function collectSettingsValues() {
+  const target = document.getElementById("settingsTarget")?.value || "";
+  const monitored = [
+    ...document.querySelectorAll('input[name="settingsMonitoredCheck"]:checked'),
+  ].map((input) => input.value);
+  if (target && !monitored.includes(target)) monitored.unshift(target);
+  if (!monitored.length) {
+    throw new Error("Selecciona al menos un dispositivo monitoreado.");
+  }
+  const interval = Number(document.getElementById("settingsInterval")?.value);
+  if (!Number.isInteger(interval) || interval < 1 || interval > 1440) {
+    throw new Error("La verificación debe ser un entero entre 1 y 1440 minutos.");
+  }
+  const duration = Number(document.getElementById("settingsDuration")?.value);
+  if (!Number.isFinite(duration) || duration < 0.1 || duration > 168) {
+    throw new Error("La duración debe estar entre 0.1 y 168 horas.");
+  }
+  const timeout = Number(document.getElementById("settingsRouterTimeout")?.value);
+  if (!Number.isFinite(timeout) || timeout < 5 || timeout > 120) {
+    throw new Error("El timeout debe estar entre 5 y 120 segundos.");
+  }
+  const timezone = (document.getElementById("settingsTimezone")?.value || "").trim();
+  if (!timezone) throw new Error("Indica la zona horaria IANA.");
+  return {
+    automation_enabled: Boolean(document.getElementById("settingsAutomationEnabled")?.checked),
+    automation_dry_run: Boolean(document.getElementById("settingsDryRun")?.checked),
+    check_interval_minutes: interval,
+    block_duration_hours: duration,
+    target_device: target,
+    monitored_devices: monitored,
+    timezone,
+    mac_auth_ssid_index: Number(document.getElementById("settingsSsid")?.value || 0),
+    router_base_url: (document.getElementById("settingsRouterUrl")?.value || "").trim(),
+    router_verify_tls: Boolean(document.getElementById("settingsRouterVerify")?.checked),
+    router_timeout_seconds: timeout,
+  };
+}
+
+async function saveSettings() {
+  const actor = (document.getElementById("settingsActor")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para auditar la configuración.", "error");
+    return;
+  }
+  let values;
+  try {
+    values = collectSettingsValues();
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  const button = document.getElementById("saveSettingsBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Guardando…";
+  }
+  try {
+    const data = await apiFetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor, values }),
+    });
+    rememberSectionActor("settingsActor");
+    renderSettings(data.settings);
+    toast(data.message || "Configuración guardada.", "success");
+    setText(
+      "settingsStatus",
+      data.changed?.length
+        ? `Aplicado: ${data.changed.join(", ")}`
+        : "Sin cambios efectivos."
+    );
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo guardar la configuración: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Guardar y aplicar";
+    }
+  }
+}
+
+async function resetSettings() {
+  const actor = (document.getElementById("settingsActor")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para auditar el restablecimiento.", "error");
+    return;
+  }
+  if (
+    !window.confirm(
+      "Se descartarán los cambios guardados en SQLite y se usarán los valores de config.yaml. ¿Continuar?"
+    )
+  ) {
+    return;
+  }
+  const button = document.getElementById("resetSettingsBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Restableciendo…";
+  }
+  try {
+    const data = await apiFetch("/api/settings", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor }),
+    });
+    rememberSectionActor("settingsActor");
+    renderSettings(data.settings);
+    toast(data.message || "Configuración restablecida.", "success");
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo restablecer la configuración: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Restablecer config.yaml";
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Bloqueos y desbloqueos                                             */
+/* ------------------------------------------------------------------ */
 function switchTab(tabId) {
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.classList.toggle("is-active", tab.dataset.tab === tabId);
@@ -747,7 +1708,10 @@ function switchTab(tabId) {
     panel.classList.toggle("is-active", panel.id === tabId);
   });
   localStorage.setItem("dashboardTab", tabId);
-  // Chart.js necesita recalcular el tamaño al mostrarse de nuevo.
+  if (tabId === "tab-configuracion") loadSettings();
+  if (tabId === "tab-tablet" && state.macDeviceKey) {
+    loadMacManagement(state.macDeviceKey, { silent: true });
+  }
   window.setTimeout(() => {
     Object.values(state.charts).forEach((chart) => {
       try {
@@ -757,46 +1721,6 @@ function switchTab(tabId) {
       }
     });
   }, 30);
-}
-
-async function loadDashboard() {
-  if (state.loading) return;
-  state.loading = true;
-  const refreshBtn = document.getElementById("refreshBtn");
-  if (refreshBtn) refreshBtn.disabled = true;
-
-  try {
-    const response = await fetch("/api/dashboard", {
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-    });
-    if (response.status === 401) {
-      window.location.href = "/login";
-      return;
-    }
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    const data = await response.json();
-    if (!data.ok) throw new Error(data.error || "Respuesta inválida");
-    state.data = data;
-    renderStatus(data.status, data);
-    renderCharts(data.charts);
-    renderBlocks(data.recent_blocks || []);
-    renderEvents(data.recent_events || []);
-    renderParental(data.parental);
-    renderMacManagement(data.mac_management);
-  } catch (error) {
-    const banner = document.getElementById("errorBanner");
-    if (banner) {
-      banner.textContent = `No se pudo cargar el dashboard: ${error.message}`;
-      banner.hidden = false;
-    }
-    toast(`No se pudo cargar el dashboard: ${error.message}`, "error");
-  } finally {
-    state.loading = false;
-    if (refreshBtn) refreshBtn.disabled = false;
-  }
 }
 
 function setDialogOpen(dialogId, open) {
@@ -819,6 +1743,29 @@ function setActorField(id, value) {
 
 function getSavedActor() {
   return localStorage.getItem("actorName") || "";
+}
+
+function getSectionActor(preferredId = "parentalActor") {
+  const value = (document.getElementById(preferredId)?.value || "").trim();
+  return value || getSavedActor();
+}
+
+function syncActorInputs() {
+  const saved = getSavedActor();
+  ACTOR_FIELDS.forEach((id) => {
+    const field = document.getElementById(id);
+    if (field && !field.value) field.value = saved;
+  });
+}
+
+function rememberSectionActor(id) {
+  const value = (document.getElementById(id)?.value || "").trim();
+  if (!value) return;
+  localStorage.setItem("actorName", value);
+  ACTOR_FIELDS.forEach((otherId) => {
+    const field = document.getElementById(otherId);
+    if (field && !field.value) field.value = value;
+  });
 }
 
 function setDurationInputState(radioName, inputId) {
@@ -848,7 +1795,6 @@ function durationText(payload) {
 async function refreshConnectivity() {
   const badge = document.getElementById("blockConnectivityBadge");
   const text = document.getElementById("blockConnectivityText");
-  const confirm = document.getElementById("confirmBlockBtn");
   const recheck = document.getElementById("recheckConnectivityBtn");
   const box = document.getElementById("blockConnectivity");
 
@@ -856,45 +1802,32 @@ async function refreshConnectivity() {
     badge.textContent = "Verificando…";
     badge.className = "badge badge--neutral";
   }
-  if (text) text.textContent = "Consultando el estado de proyector y tablet…";
-  if (confirm) confirm.disabled = true;
+  if (text) text.textContent = "Consultando el estado de los dispositivos…";
   if (recheck) recheck.disabled = true;
   if (box) box.className = "connectivity";
 
   try {
-    const response = await fetch("/api/connectivity", {
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
+    const data = await apiFetch("/api/connectivity");
     const devices = Object.values(data.devices || {});
     const online = devices.filter((device) => device.connected);
-    const missing = devices.filter((device) => !device.connected);
-    if (data.both_connected) {
-      if (badge) {
-        badge.textContent = "Ambos conectados";
-        badge.className = "badge badge--success";
-      }
-      if (text) {
-        text.textContent = `${online.map((device) => device.name).join(" y ")} conectados. Puedes bloquear ahora.`;
-      }
-      if (box) box.className = "connectivity connectivity--ok";
-      if (confirm) confirm.disabled = false;
-    } else {
-      if (badge) {
-        badge.textContent = "Falta conectar";
-        badge.className = "badge badge--danger";
-      }
-      if (text) {
-        text.textContent = missing.length
-          ? `Faltan: ${missing.map((device) => device.name).join(", ")}.`
-          : "No están ambos dispositivos conectados.";
-      }
-      if (box) box.className = "connectivity connectivity--bad";
-      if (confirm) confirm.disabled = true;
+    const offline = devices.filter((device) => !device.connected);
+    if (badge) {
+      badge.textContent = `${online.length}/${devices.length} conectados`;
+      badge.className = data.both_connected ? "badge badge--success" : "badge badge--warning";
+    }
+    if (text) {
+      const onlineText = online.length
+        ? `Conectados: ${online.map((device) => device.name).join(", ")}.`
+        : "Ningún dispositivo registrado está conectado.";
+      const offlineText = offline.length
+        ? ` Sin conexión: ${offline.map((device) => device.name).join(", ")}.`
+        : "";
+      text.textContent = `${onlineText}${offlineText} Puedes bloquear de todos modos.`;
+    }
+    if (box) {
+      box.className = data.both_connected
+        ? "connectivity connectivity--ok"
+        : "connectivity";
     }
   } catch (error) {
     if (badge) {
@@ -903,15 +1836,23 @@ async function refreshConnectivity() {
     }
     if (text) text.textContent = `No se pudo verificar: ${error.message}`;
     if (box) box.className = "connectivity connectivity--bad";
-    if (confirm) confirm.disabled = true;
   } finally {
     if (recheck) recheck.disabled = false;
   }
 }
 
-function openBlockDialog() {
-  const actor = getSavedActor();
-  setActorField("blockActor", actor);
+function openBlockDialog(deviceKeys = null) {
+  if (!state.data) {
+    toast("Espera a que cargue el dashboard.", "error");
+    return;
+  }
+  let preselected = Array.isArray(deviceKeys) ? deviceKeys : [];
+  if (!preselected.length) {
+    const target = state.data.status?.automation?.target_device;
+    if (target && !activeBlockForDevice(deviceByKey(target))) preselected = [target];
+  }
+  renderDeviceCheckGrid("blockDeviceGrid", { selected: preselected, only: "all" });
+  setActorField("blockActor", getSavedActor());
   const reason = document.getElementById("blockReason");
   if (reason) reason.value = "";
   const minutes = document.getElementById("blockMinutes");
@@ -929,9 +1870,76 @@ function closeBlockDialog() {
   setDialogOpen("blockDialog", false);
 }
 
-function openUnblockDialog() {
-  const actor = getSavedActor();
-  setActorField("dialogActor", actor);
+async function submitBlock(event) {
+  event.preventDefault();
+  const actor = (document.getElementById("blockActor")?.value || "").trim();
+  const reason = (document.getElementById("blockReason")?.value || "").trim();
+  if (!actor) {
+    toast("Debes indicar tu nombre para poder auditar el bloqueo.", "error");
+    return;
+  }
+  const deviceKeys = getCheckedDeviceKeys("blockDeviceGrid");
+  if (!deviceKeys.length) {
+    toast("Selecciona al menos un dispositivo para bloquear.", "error");
+    return;
+  }
+  let duration;
+  try {
+    duration = getDurationPayload("blockDurationMode", "blockMinutes");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  const names = deviceKeys.map((key) => deviceName(key)).join(", ");
+  if (!window.confirm(`Se bloqueará ${names} ${durationText(duration)}. ¿Continuar?`)) return;
+
+  const button = document.getElementById("confirmBlockBtn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Procesando…";
+  }
+  try {
+    const data = await apiFetch("/api/block-now", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor, reason: reason || null, device_keys: deviceKeys, ...duration }),
+    });
+    localStorage.setItem("actorName", actor);
+    closeBlockDialog();
+    toast(data.message || "Dispositivos bloqueados.", "success");
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo bloquear: ${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Bloquear seleccionados";
+    }
+  }
+}
+
+function openUnblockDialog(deviceKeys = null) {
+  if (!state.data) {
+    toast("Espera a que cargue el dashboard.", "error");
+    return;
+  }
+  let preselected = Array.isArray(deviceKeys) ? deviceKeys : [];
+  if (!preselected.length) {
+    preselected = (state.data.status?.active_blocks || [])
+      .map((block) => block.mac)
+      .map(
+        (mac) =>
+          currentDevices().find((device) => normalizedMac(device.mac) === normalizedMac(mac))
+            ?.key
+      )
+      .filter(Boolean);
+  }
+  if (!preselected.length) {
+    const target = state.data.status?.automation?.target_device;
+    if (target) preselected = [target];
+  }
+  renderDeviceCheckGrid("unblockDeviceGrid", { selected: preselected, only: "all" });
+  setActorField("dialogActor", getSavedActor());
   const reason = document.getElementById("dialogReason");
   if (reason) reason.value = "";
   const restRadio = document.querySelector('input[name="unblockDurationMode"][value="rest_of_day"]');
@@ -945,55 +1953,6 @@ function closeUnblockDialog() {
   setDialogOpen("unblockDialog", false);
 }
 
-async function submitBlock(event) {
-  event.preventDefault();
-  const actor = (document.getElementById("blockActor")?.value || "").trim();
-  const reason = (document.getElementById("blockReason")?.value || "").trim();
-  if (!actor) {
-    toast("Debes indicar tu nombre para poder auditar el bloqueo.", "error");
-    return;
-  }
-
-  let duration;
-  try {
-    duration = getDurationPayload("blockDurationMode", "blockMinutes");
-  } catch (error) {
-    toast(error.message, "error");
-    return;
-  }
-
-  const confirmation = `Se bloqueará el proyector ${durationText(duration)}. ¿Continuar?`;
-  if (!window.confirm(confirmation)) return;
-
-  const button = document.getElementById("confirmBlockBtn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Procesando…";
-  }
-  try {
-    const response = await fetch("/api/block-now", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ actor, reason: reason || null, ...duration }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
-    localStorage.setItem("actorName", actor);
-    closeBlockDialog();
-    toast(data.message || "Proyector bloqueado.", "success");
-    await loadDashboard();
-  } catch (error) {
-    toast(`No se pudo bloquear: ${error.message}`, "error");
-  } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = "Bloquear proyector";
-    }
-  }
-}
-
 async function submitUnblock(event) {
   event.preventDefault();
   const actor = (document.getElementById("dialogActor")?.value || "").trim();
@@ -1002,7 +1961,11 @@ async function submitUnblock(event) {
     toast("Debes indicar tu nombre para poder auditar el desbloqueo.", "error");
     return;
   }
-
+  const deviceKeys = getCheckedDeviceKeys("unblockDeviceGrid");
+  if (!deviceKeys.length) {
+    toast("Selecciona al menos un dispositivo para desbloquear.", "error");
+    return;
+  }
   let duration;
   try {
     duration = getDurationPayload("unblockDurationMode", "unblockMinutes");
@@ -1010,12 +1973,16 @@ async function submitUnblock(event) {
     toast(error.message, "error");
     return;
   }
-
-  const hasActive = Boolean(state.data?.status?.active_block);
-  const confirmation = hasActive
-    ? `Se levantará el bloqueo activo y la automatización se pausará ${durationText(duration)}. ¿Continuar?`
-    : `No hay un bloqueo activo. La automatización se pausará ${durationText(duration)}. ¿Continuar?`;
-  if (!window.confirm(confirmation)) return;
+  const names = deviceKeys.map((key) => deviceName(key)).join(", ");
+  if (
+    !window.confirm(
+      `Se levantará el bloqueo de ${names} y la automatización se pausará ${durationText(
+        duration
+      )}. ¿Continuar?`
+    )
+  ) {
+    return;
+  }
 
   const button = document.getElementById("confirmUnblockBtn");
   if (button) {
@@ -1023,21 +1990,17 @@ async function submitUnblock(event) {
     button.textContent = "Procesando…";
   }
   try {
-    const response = await fetch("/api/unblock", {
+    const data = await apiFetch("/api/unblock", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ actor, reason: reason || null, ...duration }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor, reason: reason || null, device_keys: deviceKeys, ...duration }),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
     localStorage.setItem("actorName", actor);
     closeUnblockDialog();
-    toast(data.message || "Bloqueo levantado.", "success");
+    toast(data.message || "Bloqueos levantados.", "success");
     await loadDashboard();
   } catch (error) {
-    toast(`No se pudo levantar el bloqueo: ${error.message}`, "error");
+    toast(`No se pudo desbloquear: ${error.message}`, "error");
   } finally {
     if (button) {
       button.disabled = false;
@@ -1047,7 +2010,7 @@ async function submitUnblock(event) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Edición del bloqueo activo                                          */
+/* Edición del bloqueo activo                                         */
 /* ------------------------------------------------------------------ */
 function toDatetimeLocalValue(value) {
   const match = String(value || "").match(
@@ -1065,20 +2028,24 @@ function updateEditBlockModeState() {
   if (datetime) datetime.disabled = mode !== "datetime";
 }
 
-function openEditBlockDialog(mode = "minutes") {
-  const active = state.data?.status?.active_block;
+function openEditBlockDialog(mode = "minutes", blockId = null) {
+  const blocks = state.data?.status?.active_blocks || [];
+  const active =
+    (blockId && blocks.find((block) => Number(block.id) === Number(blockId))) ||
+    state.data?.status?.active_block;
   if (!active) {
     toast("No hay un bloqueo activo para editar.", "error");
     return;
   }
+  state.editingBlockId = Number(active.id);
   setActorField("editBlockActor", getSavedActor());
   const reason = document.getElementById("editBlockReason");
   if (reason) reason.value = "";
   setText(
     "editBlockCurrent",
-    `Fin actual: ${active.planned_end_at_local || "—"} · ${formatRemaining(
-      active.remaining_seconds
-    )}.`
+    `${active.device_name || "Dispositivo"} · fin actual: ${
+      active.planned_end_at_local || "—"
+    } · ${formatRemaining(active.remaining_seconds)}.`
   );
   const radio = document.querySelector(
     `input[name="editBlockMode"][value="${mode}"]`
@@ -1097,7 +2064,10 @@ function closeEditBlockDialog() {
 
 async function submitEditBlock(event) {
   event.preventDefault();
-  const active = state.data?.status?.active_block;
+  const blocks = state.data?.status?.active_blocks || [];
+  const active =
+    blocks.find((block) => Number(block.id) === Number(state.editingBlockId)) ||
+    state.data?.status?.active_block;
   if (!active) {
     toast("No hay un bloqueo activo para editar.", "error");
     closeEditBlockDialog();
@@ -1139,15 +2109,11 @@ async function submitEditBlock(event) {
     button.textContent = "Aplicando…";
   }
   try {
-    const response = await fetch(`/api/block/${active.id}/edit`, {
+    const data = await apiFetch(`/api/block/${active.id}/edit`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
     localStorage.setItem("actorName", actor);
     closeEditBlockDialog();
     toast(data.message || "Bloqueo actualizado.", "success");
@@ -1163,33 +2129,8 @@ async function submitEditBlock(event) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Reglas parentales                                                   */
+/* Reglas parentales                                                  */
 /* ------------------------------------------------------------------ */
-function getSectionActor(preferredId = "parentalActor") {
-  const value = (document.getElementById(preferredId)?.value || "").trim();
-  if (value) return value;
-  const saved = getSavedActor();
-  return saved;
-}
-
-function syncActorInputs() {
-  const saved = getSavedActor();
-  ["parentalActor", "macActor", "ruleActor"].forEach((id) => {
-    const field = document.getElementById(id);
-    if (field && !field.value) field.value = saved;
-  });
-}
-
-function rememberSectionActor(id) {
-  const value = (document.getElementById(id)?.value || "").trim();
-  if (!value) return;
-  localStorage.setItem("actorName", value);
-  ["parentalActor", "macActor", "ruleActor"].forEach((otherId) => {
-    const field = document.getElementById(otherId);
-    if (field && !field.value) field.value = value;
-  });
-}
-
 function parseTimeInput(value) {
   const raw = String(value || "").trim();
   if (!raw) return null;
@@ -1247,7 +2188,29 @@ function setRuleRange(start, end) {
   updateRuleRangeHint();
 }
 
-function openRuleDialog(ruleId = null) {
+function renderRuleDevices(selectedKeys, lockedKey = null) {
+  const container = document.getElementById("ruleDevices");
+  if (!container) return;
+  const selected = new Set(selectedKeys);
+  const devices = currentDevices();
+  container.innerHTML =
+    devices
+      .map((device) =>
+        deviceCheckHtml(device, {
+          checked: selected.has(device.key),
+          disabled: Boolean(lockedKey && device.key !== lockedKey),
+        })
+      )
+      .join("") || '<p class="empty">No hay dispositivos registrados.</p>';
+  const hint = document.getElementById("ruleDeviceHint");
+  if (hint) {
+    hint.textContent = lockedKey
+      ? "Al editar, la regla se aplica a un dispositivo. Para varios, crea una regla nueva con selección múltiple."
+      : "Puedes seleccionar varios dispositivos: se crearán reglas equivalentes para cada uno.";
+  }
+}
+
+function openRuleDialog(ruleId = null, preselectedKeys = null) {
   state.ruleEditingId = ruleId;
   const rule = (state.parental?.rules || []).find(
     (item) => Number(item.id) === Number(ruleId)
@@ -1257,19 +2220,14 @@ function openRuleDialog(ruleId = null) {
   if (idField) idField.value = rule ? String(rule.id) : "";
   const name = document.getElementById("ruleName");
   if (name) name.value = rule ? rule.name : "";
-  const device = document.getElementById("ruleDevice");
-  if (device) {
-    const hasTablet = Array.from(device.options).some(
-      (option) => option.value === "tablet"
-    );
-    device.value = rule
-      ? rule.device_key
-      : hasTablet
-      ? "tablet"
-      : device.options[0]?.value || "";
-  }
   const enabled = document.getElementById("ruleEnabled");
   if (enabled) enabled.checked = rule ? Boolean(rule.enabled) : true;
+  const selected = rule
+    ? [rule.device_key]
+    : Array.isArray(preselectedKeys)
+    ? preselectedKeys
+    : [];
+  renderRuleDevices(selected, rule ? rule.device_key : null);
   document.querySelectorAll('input[name="ruleDay"]').forEach((input) => {
     input.checked = rule ? (rule.days || []).includes(Number(input.value)) : false;
   });
@@ -1299,7 +2257,13 @@ async function submitRule(event) {
     toast("El nombre de la regla no puede estar vacío.", "error");
     return;
   }
-  const deviceKey = document.getElementById("ruleDevice")?.value || "";
+  const deviceKeys = [
+    ...document.querySelectorAll('#ruleDevices input[type="checkbox"]:checked:not(:disabled)'),
+  ].map((input) => input.value);
+  if (!deviceKeys.length) {
+    toast("Selecciona al menos un dispositivo.", "error");
+    return;
+  }
   const days = Array.from(
     document.querySelectorAll('input[name="ruleDay"]:checked')
   ).map((input) => Number(input.value));
@@ -1317,42 +2281,47 @@ async function submitRule(event) {
     toast("La hora de inicio y fin no pueden ser iguales.", "error");
     return;
   }
+  const editing = state.ruleEditingId;
   const payload = {
     actor,
-    device_key: deviceKey,
     name,
     days,
     start_minute: start,
     end_minute: end,
     enabled: Boolean(document.getElementById("ruleEnabled")?.checked),
   };
+  if (editing) payload.device_key = deviceKeys[0];
+  else payload.device_keys = deviceKeys;
+
   const button = document.getElementById("saveRuleBtn");
   if (button) {
     button.disabled = true;
     button.textContent = "Guardando…";
   }
   try {
-    const editing = state.ruleEditingId;
-    const response = await fetch(
+    const data = await apiFetch(
       editing ? `/api/parental/rules/${editing}` : "/api/parental/rules",
       {
         method: editing ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }
     );
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
     rememberSectionActor("ruleActor");
     closeRuleDialog();
-    if (data.rule?.sync_error) {
-      toast(`Regla guardada, pero el router falló: ${data.rule.sync_error}`, "error");
+    const syncError = data.rule?.sync_error;
+    if (syncError) {
+      toast(`Regla guardada, pero el router falló: ${syncError}`, "error");
+    } else if (editing) {
+      toast("Regla actualizada.", "success");
     } else {
-      toast(editing ? "Regla actualizada." : "Regla creada.", "success");
+      toast(
+        `Regla creada para ${data.count || deviceKeys.length} dispositivo(s).`,
+        "success"
+      );
     }
     await loadDashboard();
+    await loadSettings();
   } catch (error) {
     toast(`No se pudo guardar la regla: ${error.message}`, "error");
   } finally {
@@ -1370,15 +2339,11 @@ async function toggleRuleSkip(ruleId, skip) {
     return;
   }
   try {
-    const response = await fetch(`/api/parental/rules/${ruleId}/skip`, {
+    const data = await apiFetch(`/api/parental/rules/${ruleId}/skip`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ actor, skip }),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
     rememberSectionActor("parentalActor");
     if (data.rule?.sync_error) {
       toast(`Regla guardada, pero el router falló: ${data.rule.sync_error}`, "error");
@@ -1401,15 +2366,11 @@ async function deleteRule(ruleId) {
     return;
   }
   try {
-    const response = await fetch(`/api/parental/rules/${ruleId}`, {
+    const data = await apiFetch(`/api/parental/rules/${ruleId}`, {
       method: "DELETE",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ actor }),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
     rememberSectionActor("parentalActor");
     if (data.sync_error) {
       toast(`Regla eliminada, pero el router falló: ${data.sync_error}`, "error");
@@ -1417,184 +2378,54 @@ async function deleteRule(ruleId) {
       toast("Regla eliminada.", "success");
     }
     await loadDashboard();
+    await loadSettings();
   } catch (error) {
     toast(`No se pudo eliminar la regla: ${error.message}`, "error");
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* Detección y cambio de MAC                                           */
+/* Carga principal                                                    */
 /* ------------------------------------------------------------------ */
-function renderMacCandidates(data) {
-  const container = document.getElementById("macCandidates");
-  const hint = document.getElementById("macCandidatesHint");
-  const apply = document.getElementById("applyMacBtn");
-  state.macCandidates = data || null;
-  state.selectedMac = null;
-  if (apply) apply.disabled = true;
-  if (!container) return;
+async function loadDashboard() {
+  if (state.loading) return;
+  state.loading = true;
+  const refreshBtn = document.getElementById("refreshBtn");
+  if (refreshBtn) refreshBtn.disabled = true;
 
-  if (!data) {
-    container.innerHTML = '<p class="empty">Sin búsqueda realizada.</p>';
-    if (hint) hint.textContent = "Pulsa “Buscar iPad por nombre” para consultar el mapa de red del router.";
-    return;
-  }
-  if (data.connected) {
-    container.innerHTML =
-      '<p class="empty">La tablet está conectada con su MAC actual. Desconéctala para buscar una MAC nueva.</p>';
-    if (hint) hint.textContent = "La tablet aparece conectada; no se consultó el mapa de red.";
-    return;
-  }
-
-  const candidates = data.candidates || [];
-  const others = (data.devices || []).filter(
-    (device) =>
-      !device.is_current &&
-      !candidates.some((candidate) => candidate.mac === device.mac)
-  );
-  const parts = [];
-  if (candidates.length) {
-    parts.push(
-      candidates
-        .map(
-          (candidate) => `
-            <label class="candidate">
-              <input type="radio" name="macCandidate" value="${escapeHtml(candidate.mac)}"
-                data-name="${escapeHtml(candidate.name)}" data-ip="${escapeHtml(candidate.ip || "")}">
-              <span class="candidate__body">
-                <strong>${escapeHtml(candidate.name)}</strong>
-                <small>${escapeHtml(candidate.ip || "Sin IP")} · coincide con “iPad”</small>
-              </span>
-              <code class="candidate__mac">${escapeHtml(candidate.mac)}</code>
-            </label>
-          `
-        )
-        .join("")
-    );
-  } else {
-    parts.push(
-      '<p class="empty">No se encontró ningún dispositivo cuyo nombre contenga “ipad”.</p>'
-    );
-  }
-  if (others.length) {
-    parts.push(`
-      <details class="candidate-others">
-        <summary>Ver otros dispositivos detectados (${others.length})</summary>
-        <div class="candidate-list">
-          ${others
-            .map(
-              (device) => `
-                <label class="candidate">
-                  <input type="radio" name="macCandidate" value="${escapeHtml(device.mac)}"
-                    data-name="${escapeHtml(device.name)}" data-ip="${escapeHtml(device.ip || "")}">
-                  <span class="candidate__body">
-                    <strong>${escapeHtml(device.name)}</strong>
-                    <small>${escapeHtml(device.ip || "Sin IP")}</small>
-                  </span>
-                  <code class="candidate__mac">${escapeHtml(device.mac)}</code>
-                </label>
-              `
-            )
-            .join("")}
-        </div>
-      </details>
-    `);
-  }
-  container.innerHTML = parts.join("");
-  if (hint) {
-    hint.textContent = candidates.length
-      ? `Se encontraron ${candidates.length} candidato(s) con “iPad” en el nombre. Selecciona uno y confirma.`
-      : "No hubo coincidencias por nombre. Puedes abrir “Otros dispositivos” si reconoces la tablet.";
-  }
-}
-
-async function findMacCandidates() {
-  const actor = (document.getElementById("macActor")?.value || "").trim();
-  if (actor) rememberSectionActor("macActor");
-  const button = document.getElementById("findMacBtn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Buscando…";
-  }
   try {
-    const response = await fetch("/api/devices/tablet/mac-candidates", {
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
+    const data = await apiFetch("/api/dashboard");
+    state.data = data;
+    renderStatus(data.status, data);
+    renderCharts(data.charts);
+    renderBlocks(data.recent_blocks || []);
+    renderEvents(data.recent_events || []);
+    renderParental(data.parental);
+    renderDevicesTab(data);
+
+    const devices = Object.values(data.status?.devices || {});
+    syncMacDeviceSelect(devices);
+    if (data.mac_management && data.mac_management.device_key === state.macDeviceKey) {
+      renderMacManagement(data.mac_management);
+    } else if (state.macDeviceKey) {
+      loadMacManagement(state.macDeviceKey, { silent: true });
     }
-    renderMacCandidates(data);
-    toast(
-      data.connected
-        ? "La tablet está conectada; desconéctala para buscar otra MAC."
-        : "Búsqueda completada.",
-      data.connected ? "error" : "success"
-    );
   } catch (error) {
-    toast(`No se pudo buscar la MAC: ${error.message}`, "error");
-  } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = "Buscar iPad por nombre";
+    const banner = document.getElementById("errorBanner");
+    if (banner) {
+      banner.textContent = `No se pudo cargar el dashboard: ${error.message}`;
+      banner.hidden = false;
     }
+    toast(`No se pudo cargar el dashboard: ${error.message}`, "error");
+  } finally {
+    state.loading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
   }
 }
 
-async function applySelectedMac() {
-  const selected = document.querySelector('input[name="macCandidate"]:checked');
-  if (!selected) {
-    toast("Selecciona un candidato de la lista.", "error");
-    return;
-  }
-  const actor = (document.getElementById("macActor")?.value || "").trim();
-  if (!actor) {
-    toast("Escribe tu nombre para confirmar el cambio de MAC.", "error");
-    return;
-  }
-  const current = state.mac?.current_mac || "—";
-  const chosen = selected.value;
-  if (!window.confirm(`¿Actualizar la MAC de la tablet de ${current} a ${chosen}?`)) {
-    return;
-  }
-  const button = document.getElementById("applyMacBtn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Actualizando…";
-  }
-  try {
-    const response = await fetch("/api/devices/tablet/mac", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        actor,
-        mac: chosen,
-        detected_name: selected.dataset.name || null,
-        detected_ip: selected.dataset.ip || null,
-        reason: "Detección manual por nombre iPad",
-      }),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
-    }
-    rememberSectionActor("macActor");
-    toast(data.message || "MAC actualizada.", "success");
-    state.macCandidates = null;
-    state.selectedMac = null;
-    renderMacCandidates(null);
-    await loadDashboard();
-  } catch (error) {
-    toast(`No se pudo actualizar la MAC: ${error.message}`, "error");
-  } finally {
-    if (button) {
-      button.disabled = !document.querySelector('input[name="macCandidate"]:checked');
-      button.textContent = "Confirmar nueva MAC";
-    }
-  }
-}
-
+/* ------------------------------------------------------------------ */
+/* Eventos                                                            */
+/* ------------------------------------------------------------------ */
 function setup() {
   const refreshBtn = document.getElementById("refreshBtn");
   if (refreshBtn) refreshBtn.addEventListener("click", loadDashboard);
@@ -1606,22 +2437,20 @@ function setup() {
   if (savedTab && document.getElementById(savedTab)) switchTab(savedTab);
 
   syncActorInputs();
-  document.getElementById("parentalActor")?.addEventListener("change", () => {
-    rememberSectionActor("parentalActor");
-  });
-  document.getElementById("macActor")?.addEventListener("change", () => {
-    rememberSectionActor("macActor");
-  });
-  document.getElementById("ruleActor")?.addEventListener("change", () => {
-    rememberSectionActor("ruleActor");
+  ACTOR_FIELDS.forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", () => {
+      rememberSectionActor(id);
+    });
   });
 
-  document
-    .getElementById("openShortenBlockBtn")
-    ?.addEventListener("click", () => openEditBlockDialog("minutes"));
-  document
-    .getElementById("openScheduleBlockBtn")
-    ?.addEventListener("click", () => openEditBlockDialog("datetime"));
+  /* Bloques activos */
+  document.getElementById("activeBlocksList")?.addEventListener("click", (event) => {
+    const edit = event.target.closest("[data-block-edit]");
+    if (edit) {
+      openEditBlockDialog(edit.dataset.mode || "minutes", Number(edit.dataset.blockEdit));
+    }
+  });
+
   document
     .getElementById("closeEditBlockDialogBtn")
     ?.addEventListener("click", closeEditBlockDialog);
@@ -1631,11 +2460,9 @@ function setup() {
   document
     .getElementById("editBlockForm")
     ?.addEventListener("submit", submitEditBlock);
-  document
-    .querySelectorAll('input[name="editBlockMode"]')
-    .forEach((radio) => {
-      radio.addEventListener("change", updateEditBlockModeState);
-    });
+  document.querySelectorAll('input[name="editBlockMode"]').forEach((radio) => {
+    radio.addEventListener("change", updateEditBlockModeState);
+  });
   document.getElementById("editBlockMinutes")?.addEventListener("focus", () => {
     const radio = document.querySelector('input[name="editBlockMode"][value="minutes"]');
     if (radio) radio.checked = true;
@@ -1648,15 +2475,131 @@ function setup() {
   });
   updateEditBlockModeState();
 
+  /* Bloquear / desbloquear */
+  document.getElementById("openBlockBtn")?.addEventListener("click", () => openBlockDialog());
+  document.getElementById("openUnblockBtn")?.addEventListener("click", () => openUnblockDialog());
+  document.getElementById("closeBlockDialogBtn")?.addEventListener("click", closeBlockDialog);
+  document.getElementById("cancelBlockDialogBtn")?.addEventListener("click", closeBlockDialog);
+  document.getElementById("blockForm")?.addEventListener("submit", submitBlock);
+  document.getElementById("recheckConnectivityBtn")?.addEventListener("click", refreshConnectivity);
+  document.getElementById("closeDialogBtn")?.addEventListener("click", closeUnblockDialog);
+  document.getElementById("cancelDialogBtn")?.addEventListener("click", closeUnblockDialog);
+  document.getElementById("unblockForm")?.addEventListener("submit", submitUnblock);
+
   document
-    .getElementById("newRuleBtn")
-    ?.addEventListener("click", () => openRuleDialog(null));
-  document
-    .getElementById("closeRuleDialogBtn")
-    ?.addEventListener("click", closeRuleDialog);
-  document
-    .getElementById("cancelRuleBtn")
-    ?.addEventListener("click", closeRuleDialog);
+    .querySelectorAll('input[name="blockDurationMode"], input[name="unblockDurationMode"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", () => {
+        setDurationInputState("blockDurationMode", "blockMinutes");
+        setDurationInputState("unblockDurationMode", "unblockMinutes");
+      });
+    });
+  document.getElementById("blockMinutes")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="blockDurationMode"][value="minutes"]');
+    if (radio) {
+      radio.checked = true;
+      setDurationInputState("blockDurationMode", "blockMinutes");
+    }
+  });
+  document.getElementById("unblockMinutes")?.addEventListener("focus", () => {
+    const radio = document.querySelector('input[name="unblockDurationMode"][value="minutes"]');
+    if (radio) {
+      radio.checked = true;
+      setDurationInputState("unblockDurationMode", "unblockMinutes");
+    }
+  });
+  setDurationInputState("blockDurationMode", "blockMinutes");
+  setDurationInputState("unblockDurationMode", "unblockMinutes");
+
+  /* Dispositivos */
+  document.getElementById("discoverDevicesBtn")?.addEventListener("click", openDiscoverDialog);
+  document.getElementById("addDeviceBtn")?.addEventListener("click", () => openDeviceDialog());
+  document.getElementById("closeDiscoverDialogBtn")?.addEventListener("click", () => {
+    setDialogOpen("discoverDialog", false);
+  });
+  document.getElementById("reloadDiscoverBtn")?.addEventListener("click", loadDiscovery);
+  document.getElementById("discoverSearch")?.addEventListener("input", renderDiscovery);
+  document.getElementById("discoverResults")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-discover-add]");
+    if (button) addDiscoveredDevice(button);
+  });
+
+  document.getElementById("closeDeviceDialogBtn")?.addEventListener("click", () => {
+    setDialogOpen("deviceDialog", false);
+  });
+  document.getElementById("cancelDeviceDialogBtn")?.addEventListener("click", () => {
+    setDialogOpen("deviceDialog", false);
+  });
+  document.getElementById("deviceForm")?.addEventListener("submit", submitDevice);
+
+  document.getElementById("deviceSelectAll")?.addEventListener("change", (event) => {
+    const checked = event.target.checked;
+    const devices = currentDevices();
+    state.selectedDevices = checked
+      ? new Set(devices.map((device) => device.key))
+      : new Set();
+    renderDevicesTab(state.data);
+  });
+
+  document.getElementById("devicesBody")?.addEventListener("change", (event) => {
+    if (event.target.matches("[data-device-select]")) {
+      const key = event.target.dataset.deviceSelect;
+      if (event.target.checked) state.selectedDevices.add(key);
+      else state.selectedDevices.delete(key);
+      renderDevicesTab(state.data);
+    }
+  });
+
+  document.getElementById("devicesBody")?.addEventListener("click", (event) => {
+    const block = event.target.closest("[data-device-block]");
+    if (block) {
+      openBlockDialog([block.dataset.deviceBlock]);
+      return;
+    }
+    const unblock = event.target.closest("[data-device-unblock]");
+    if (unblock) {
+      openUnblockDialog([unblock.dataset.deviceUnblock]);
+      return;
+    }
+    const rule = event.target.closest("[data-device-rule]");
+    if (rule) {
+      openRuleDialog(null, [rule.dataset.deviceRule]);
+      return;
+    }
+    const mac = event.target.closest("[data-device-mac]");
+    if (mac) {
+      state.macDeviceKey = mac.dataset.deviceMac;
+      const select = document.getElementById("macDeviceSelect");
+      if (select) select.value = state.macDeviceKey;
+      switchTab("tab-tablet");
+      return;
+    }
+    const edit = event.target.closest("[data-device-edit]");
+    if (edit) {
+      openDeviceDialog(edit.dataset.deviceEdit);
+      return;
+    }
+    const remove = event.target.closest("[data-device-delete]");
+    if (remove) deleteDevice(remove.dataset.deviceDelete);
+  });
+
+  document.getElementById("blockSelectedDevicesBtn")?.addEventListener("click", () => {
+    const keys = requireSelectedDevices();
+    if (keys) openBlockDialog(keys);
+  });
+  document.getElementById("unblockSelectedDevicesBtn")?.addEventListener("click", () => {
+    const keys = requireSelectedDevices();
+    if (keys) openUnblockDialog(keys);
+  });
+  document.getElementById("parentalSelectedDevicesBtn")?.addEventListener("click", () => {
+    const keys = requireSelectedDevices();
+    if (keys) openRuleDialog(null, keys);
+  });
+
+  /* Parental */
+  document.getElementById("newRuleBtn")?.addEventListener("click", () => openRuleDialog(null));
+  document.getElementById("closeRuleDialogBtn")?.addEventListener("click", closeRuleDialog);
+  document.getElementById("cancelRuleBtn")?.addEventListener("click", closeRuleDialog);
   document.getElementById("ruleForm")?.addEventListener("submit", submitRule);
   document.getElementById("ruleStartRange")?.addEventListener("input", (event) => {
     const value = Number(event.target.value);
@@ -1702,6 +2645,14 @@ function setup() {
       toggleRuleSkip(Number(skip.dataset.ruleSkip), skip.dataset.skip === "true");
     }
   });
+
+  /* MAC */
+  document.getElementById("macDeviceSelect")?.addEventListener("change", (event) => {
+    state.macDeviceKey = event.target.value;
+    state.macCandidates = null;
+    renderMacCandidates(null);
+    loadMacManagement(state.macDeviceKey);
+  });
   document.getElementById("findMacBtn")?.addEventListener("click", findMacCandidates);
   document.getElementById("macCandidates")?.addEventListener("change", (event) => {
     if (event.target.name === "macCandidate") {
@@ -1711,54 +2662,17 @@ function setup() {
   });
   document.getElementById("applyMacBtn")?.addEventListener("click", applySelectedMac);
 
-  const openBlockBtn = document.getElementById("openBlockBtn");
-  if (openBlockBtn) openBlockBtn.addEventListener("click", openBlockDialog);
-
-  const openUnblockBtn = document.getElementById("openUnblockBtn");
-  if (openUnblockBtn) openUnblockBtn.addEventListener("click", openUnblockDialog);
-
-  const closeBlockBtn = document.getElementById("closeBlockDialogBtn");
-  if (closeBlockBtn) closeBlockBtn.addEventListener("click", closeBlockDialog);
-  const cancelBlockBtn = document.getElementById("cancelBlockDialogBtn");
-  if (cancelBlockBtn) cancelBlockBtn.addEventListener("click", closeBlockDialog);
-  const blockForm = document.getElementById("blockForm");
-  if (blockForm) blockForm.addEventListener("submit", submitBlock);
-  const recheckBtn = document.getElementById("recheckConnectivityBtn");
-  if (recheckBtn) recheckBtn.addEventListener("click", refreshConnectivity);
-
-  const closeBtn = document.getElementById("closeDialogBtn");
-  if (closeBtn) closeBtn.addEventListener("click", closeUnblockDialog);
-  const cancelBtn = document.getElementById("cancelDialogBtn");
-  if (cancelBtn) cancelBtn.addEventListener("click", closeUnblockDialog);
-  const unblockForm = document.getElementById("unblockForm");
-  if (unblockForm) unblockForm.addEventListener("submit", submitUnblock);
-
-  document
-    .querySelectorAll('input[name="blockDurationMode"], input[name="unblockDurationMode"]')
-    .forEach((radio) => {
-      radio.addEventListener("change", () => {
-        setDurationInputState("blockDurationMode", "blockMinutes");
-        setDurationInputState("unblockDurationMode", "unblockMinutes");
-      });
-    });
-
-  document.getElementById("blockMinutes")?.addEventListener("focus", () => {
-    const radio = document.querySelector('input[name="blockDurationMode"][value="minutes"]');
-    if (radio) {
-      radio.checked = true;
-      setDurationInputState("blockDurationMode", "blockMinutes");
-    }
-  });
-  document.getElementById("unblockMinutes")?.addEventListener("focus", () => {
-    const radio = document.querySelector('input[name="unblockDurationMode"][value="minutes"]');
-    if (radio) {
-      radio.checked = true;
-      setDurationInputState("unblockDurationMode", "unblockMinutes");
-    }
+  /* Configuración */
+  document.getElementById("saveSettingsBtn")?.addEventListener("click", saveSettings);
+  document.getElementById("resetSettingsBtn")?.addEventListener("click", resetSettings);
+  document.getElementById("settingsTarget")?.addEventListener("change", (event) => {
+    const checkbox = document.querySelector(
+      `input[name="settingsMonitoredCheck"][value="${event.target.value}"]`
+    );
+    if (checkbox) checkbox.checked = true;
   });
 
-  setDurationInputState("blockDurationMode", "blockMinutes");
-  setDurationInputState("unblockDurationMode", "unblockMinutes");
+  loadSettings();
   loadDashboard();
   window.setInterval(loadDashboard, 30000);
 }

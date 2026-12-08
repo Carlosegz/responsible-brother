@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Control de pantallas y red</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=4">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=5">
   <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=4"></script>
+  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=5"></script>
 </head>
 <body>
   <header class="topbar">
@@ -41,8 +41,8 @@
         <p class="eyebrow">Panel local</p>
         <h2>Estado del control</h2>
         <p class="hero__text">
-          Bloqueo automático del proyector, reglas parentales por dispositivo y
-          detección manual de la nueva MAC de la tablet. Todo con auditoría local.
+          Registro de dispositivos, bloqueos individuales o múltiples, reglas
+          parentales por equipo, configuración interactiva y auditoría local.
         </p>
       </div>
       <div class="hero__stats">
@@ -59,8 +59,10 @@
 
     <nav class="tabs" aria-label="Secciones del panel">
       <button type="button" class="tab is-active" data-tab="tab-resumen">Resumen</button>
+      <button type="button" class="tab" data-tab="tab-dispositivos">Dispositivos</button>
       <button type="button" class="tab" data-tab="tab-parental">Control parental</button>
-      <button type="button" class="tab" data-tab="tab-tablet">Tablet / MAC</button>
+      <button type="button" class="tab" data-tab="tab-tablet">MAC e historial</button>
+      <button type="button" class="tab" data-tab="tab-configuracion">Configuración</button>
     </nav>
 
     <div class="tab-panel is-active" id="tab-resumen">
@@ -77,16 +79,13 @@
 
       <article class="card card--status">
         <div class="card__head">
-          <h3>Bloqueo activo</h3>
-          <span class="badge badge--neutral" id="blockBadge">No</span>
+          <h3>Bloqueos activos</h3>
+          <span class="badge badge--neutral" id="blockBadge">0</span>
         </div>
         <p class="card__value" id="activeBlock">Sin bloqueo</p>
         <p class="muted" id="blockDetail">No hay ningún bloqueo de MAC activo.</p>
         <p class="tiny" id="blockRemaining"></p>
-        <div class="card__actions" id="blockActions" hidden>
-          <button class="button button--ghost" id="openShortenBlockBtn" type="button">Acotar</button>
-          <button class="button button--ghost" id="openScheduleBlockBtn" type="button">Programar desbloqueo</button>
-        </div>
+        <div class="active-blocks" id="activeBlocksList"></div>
       </article>
 
       <article class="card card--status">
@@ -103,8 +102,8 @@
     <section class="card">
       <div class="card__head card__head--wrap">
         <div>
-          <h3>Dispositivos monitoreados</h3>
-          <p class="muted">Detección en 2.4 GHz y 5 GHz mediante el portal del router.</p>
+          <h3>Dispositivos registrados</h3>
+          <p class="muted">Estado de conexión en 2.4 GHz y 5 GHz mediante el portal del router.</p>
         </div>
         <span class="badge badge--neutral" id="targetBadge">Objetivo: —</span>
       </div>
@@ -115,15 +114,15 @@
       <article class="action-card action-card--block">
         <div>
           <p class="eyebrow">Acción manual</p>
-          <h3>Bloquear proyector ahora</h3>
+          <h3>Bloquear dispositivos</h3>
           <p class="muted">
-            Solo se permite si el proyector y la tablet están conectados en este
-            momento. Elige una duración en minutos o hasta el final del día.
+            Selecciona uno o varios equipos registrados. El bloqueo se aplica por
+            MAC y no depende de la regla automática del proyector.
           </p>
         </div>
         <div class="action-card__form">
           <button class="button button--danger" id="openBlockBtn" type="button">
-            Bloquear proyector
+            Bloquear dispositivos
           </button>
         </div>
       </article>
@@ -131,15 +130,15 @@
       <article class="action-card action-card--unblock">
         <div>
           <p class="eyebrow">Acción manual</p>
-          <h3>Levantar bloqueo</h3>
+          <h3>Desbloquear dispositivos</h3>
           <p class="muted">
-            Quita la MAC del proyector de la lista Deny y pausa la automatización
-            por minutos o por el resto del día. Queda registrado quién lo hizo.
+            Levanta los bloqueos seleccionados y pausa la automatización para esos
+            equipos por minutos o por el resto del día.
           </p>
         </div>
         <div class="action-card__form">
           <button class="button button--primary" id="openUnblockBtn" type="button">
-            Levantar bloqueo
+            Desbloquear dispositivos
           </button>
         </div>
       </article>
@@ -182,7 +181,7 @@
                 <th>Fin previsto</th>
                 <th>Duración</th>
                 <th>Estado</th>
-                <th>Origen</th>
+                <th>Dispositivo / origen</th>
                 <th>MAC</th>
               </tr>
             </thead>
@@ -219,6 +218,73 @@
       </article>
     </section>
     </div><!-- /tab-resumen -->
+
+    <div class="tab-panel" id="tab-dispositivos">
+      <section class="card">
+        <div class="card__head card__head--wrap">
+          <div>
+            <h3>Dispositivos registrados</h3>
+            <p class="muted">
+              La lista vive en SQLite. Puedes buscar equipos conectados en el
+              router o agregar uno manualmente con nombre y MAC.
+            </p>
+          </div>
+          <div class="inline-form">
+            <label class="field field--inline">
+              <span>Tu nombre</span>
+              <input id="devicesActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+            </label>
+            <button class="button button--ghost" id="discoverDevicesBtn" type="button">
+              Buscar en el router
+            </button>
+            <button class="button button--primary" id="addDeviceBtn" type="button">
+              Agregar manual
+            </button>
+          </div>
+        </div>
+        <div class="mini-stats">
+          <div class="mini-stat"><span id="deviceTotal">0</span><small>dispositivos</small></div>
+          <div class="mini-stat"><span id="deviceOnline">0</span><small>conectados</small></div>
+          <div class="mini-stat"><span id="deviceBlocked">0</span><small>bloqueados</small></div>
+          <div class="mini-stat"><span id="deviceRuleCount">0</span><small>reglas parentales</small></div>
+        </div>
+        <div class="bulk-bar">
+          <label class="checkbox-field checkbox-field--inline">
+            <input id="deviceSelectAll" type="checkbox">
+            <span>Seleccionar todos</span>
+          </label>
+          <div class="bulk-bar__actions">
+            <button class="button button--danger" id="blockSelectedDevicesBtn" type="button">
+              Bloquear seleccionados
+            </button>
+            <button class="button button--ghost" id="unblockSelectedDevicesBtn" type="button">
+              Desbloquear seleccionados
+            </button>
+            <button class="button button--ghost" id="parentalSelectedDevicesBtn" type="button">
+              Regla parental
+            </button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th class="cell-check"><span class="sr-only">Seleccionar</span></th>
+                <th>Dispositivo</th>
+                <th>MAC</th>
+                <th>Conexión</th>
+                <th>Reglas</th>
+                <th>Bloqueo</th>
+                <th>Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="devicesBody">
+              <tr><td colspan="7" class="empty">Cargando dispositivos…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div><!-- /tab-dispositivos -->
 
     <div class="tab-panel" id="tab-parental">
       <section class="card">
@@ -286,8 +352,9 @@
     <div class="tab-panel" id="tab-tablet">
       <section class="grid grid--status">
         <article class="card card--status">
-          <div class="card__head">
+          <div class="card__head card__head--wrap">
             <h3>Dispositivo</h3>
+            <select id="macDeviceSelect" class="select--compact" aria-label="Dispositivo para gestionar la MAC"></select>
             <span class="badge badge--neutral" id="macDeviceBadge">Sin datos</span>
           </div>
           <p class="card__value" id="macDeviceName">Tablet</p>
@@ -308,13 +375,13 @@
             <h3>Detección por nombre</h3>
             <span class="badge badge--neutral" id="macDetectBadge">Manual</span>
           </div>
-          <p class="card__value" id="macDetectTitle">Buscar “iPad”</p>
+          <p class="card__value" id="macDetectTitle">Buscar MAC nueva</p>
           <p class="muted" id="macDetectText">
-            Cuando la tablet no esté conectada, busca equipos cuyo nombre
-            contenga “ipad” y confirma la nueva MAC.
+            Cuando el dispositivo no esté conectado, consulta el mapa de red y
+            confirma la nueva MAC.
           </p>
           <button class="button button--primary" id="findMacBtn" type="button">
-            Buscar iPad por nombre
+            Buscar MAC en el router
           </button>
         </article>
       </section>
@@ -324,7 +391,7 @@
           <div>
             <h3>Candidatos encontrados</h3>
             <p class="muted" id="macCandidatesHint">
-              Pulsa “Buscar iPad por nombre” para consultar el mapa de red del router.
+              Pulsa “Buscar MAC en el router” para consultar el mapa de red del router.
             </p>
           </div>
           <label class="field field--inline">
@@ -376,6 +443,116 @@
       </section>
     </div><!-- /tab-tablet -->
 
+    <div class="tab-panel" id="tab-configuracion">
+      <section class="grid grid--settings">
+        <article class="card">
+          <div class="card__head card__head--wrap">
+            <div>
+              <h3>Automatización</h3>
+              <p class="muted">
+                Configuración efectiva guardada en SQLite. config.yaml queda como
+                valores iniciales de respaldo.
+              </p>
+            </div>
+            <label class="field field--inline">
+              <span>Tu nombre</span>
+              <input id="settingsActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="checkbox-field">
+              <input id="settingsAutomationEnabled" type="checkbox">
+              <span>Automatización habilitada</span>
+            </label>
+            <label class="checkbox-field">
+              <input id="settingsDryRun" type="checkbox">
+              <span>Modo dry-run (detecta pero no bloquea)</span>
+            </label>
+            <label class="field">
+              <span>Verificar cada (minutos)</span>
+              <input id="settingsInterval" type="number" min="1" max="1440" step="1">
+            </label>
+            <label class="field">
+              <span>Duración por defecto (horas)</span>
+              <input id="settingsDuration" type="number" min="0.1" max="168" step="0.05">
+            </label>
+            <label class="field">
+              <span>Dispositivo objetivo automático</span>
+              <select id="settingsTarget"></select>
+            </label>
+            <label class="field">
+              <span>Zona horaria IANA</span>
+              <input id="settingsTimezone" type="text" placeholder="America/Bogota">
+            </label>
+          </div>
+          <fieldset class="device-fieldset">
+            <legend>Dispositivos monitoreados para el bloqueo automático</legend>
+            <div class="device-check-grid" id="settingsMonitored"></div>
+            <p class="tiny">
+              El dispositivo objetivo siempre se incluye. Los bloqueos manuales
+              pueden usar cualquier dispositivo registrado.
+            </p>
+          </fieldset>
+          <div class="settings-actions">
+            <button class="button button--primary" id="saveSettingsBtn" type="button">
+              Guardar y aplicar
+            </button>
+            <button class="button button--ghost" id="resetSettingsBtn" type="button">
+              Restablecer config.yaml
+            </button>
+            <span class="tiny" id="settingsStatus"></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card__head">
+            <h3>Router y MAC Authentication</h3>
+          </div>
+          <div class="form-grid">
+            <label class="field field--full">
+              <span>URL del portal</span>
+              <input id="settingsRouterUrl" type="text" placeholder="https://192.168.1.1:8000">
+            </label>
+            <label class="field">
+              <span>SSID index</span>
+              <select id="settingsSsid">
+                <option value="0">0 · Red principal</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Timeout (segundos)</span>
+              <input id="settingsRouterTimeout" type="number" min="5" max="120" step="1">
+            </label>
+            <label class="checkbox-field">
+              <input id="settingsRouterVerify" type="checkbox">
+              <span>Verificar certificado TLS</span>
+            </label>
+          </div>
+          <p class="tiny">
+            La contraseña del router y el PIN se leen de <code>.env</code> y no se
+            editan desde la web. Cambiar el SSID index exige que no haya bloqueos
+            ni reglas parentales activas.
+          </p>
+        </article>
+
+        <article class="card">
+          <div class="card__head">
+            <h3>Servidor y archivos</h3>
+            <span class="badge badge--warning">Requiere reiniciar run.py</span>
+          </div>
+          <dl class="settings-readonly" id="settingsReadonly"></dl>
+          <p class="tiny">
+            Para cambiar host, puerto, base de datos o rutas de logs detén el
+            servidor, edita <code>config.yaml</code> y vuelve a iniciar. El resto de
+            ajustes se aplica en caliente al guardar.
+          </p>
+        </article>
+      </section>
+    </div><!-- /tab-configuracion -->
+
     <footer class="footer">
       <span>Zona horaria: <strong>{{ timezone }}</strong></span>
       <span>Los datos se guardan localmente en SQLite.</span>
@@ -387,21 +564,29 @@
       <div class="dialog__head">
         <div>
           <p class="eyebrow">Confirmación auditada</p>
-          <h3>Bloquear proyector ahora</h3>
+          <h3>Bloquear dispositivos</h3>
         </div>
         <button type="button" class="icon-button" id="closeBlockDialogBtn" aria-label="Cerrar">×</button>
       </div>
       <p class="muted">
-        Se agrega la MAC del proyector a la lista Deny de
-        <strong>MAC Authentication</strong> y se quita automáticamente al terminar
-        la duración. La regla de horario parental que ya tienes configurada no se
-        modifica.
+        Se agregan las MAC seleccionadas a la lista Deny de
+        <strong>MAC Authentication</strong> y se quitan automáticamente al terminar
+        la duración. Las reglas parentales no se modifican.
       </p>
+
+      <fieldset class="device-fieldset">
+        <legend>Dispositivos a bloquear</legend>
+        <div class="device-check-grid" id="blockDeviceGrid"></div>
+        <p class="tiny">
+          Puedes bloquear equipos desconectados: la MAC quedará en Deny y se
+          aplicará cuando el equipo vuelva a conectarse.
+        </p>
+      </fieldset>
 
       <div class="connectivity" id="blockConnectivity">
         <span class="badge badge--neutral" id="blockConnectivityBadge">Verificando…</span>
         <span class="connectivity__text" id="blockConnectivityText">
-          Consultando el estado de proyector y tablet…
+          Consultando el estado de los dispositivos…
         </span>
         <button type="button" class="link-button" id="recheckConnectivityBtn">
           Verificar de nuevo
@@ -443,7 +628,7 @@
       <p class="tiny" id="blockAuditHint">Se guardará tu IP y, si se puede, tu MAC.</p>
       <div class="dialog__actions">
         <button type="button" class="button button--ghost" id="cancelBlockDialogBtn">Cancelar</button>
-        <button type="submit" class="button button--danger" id="confirmBlockBtn">Bloquear proyector</button>
+        <button type="submit" class="button button--danger" id="confirmBlockBtn">Bloquear seleccionados</button>
       </div>
     </form>
   </dialog>
@@ -453,15 +638,20 @@
       <div class="dialog__head">
         <div>
           <p class="eyebrow">Confirmación auditada</p>
-          <h3>Levantar bloqueo</h3>
+          <h3>Desbloquear dispositivos</h3>
         </div>
         <button type="button" class="icon-button" id="closeDialogBtn" aria-label="Cerrar">×</button>
       </div>
       <p class="muted">
-        Se quita la entrada del proyector en <strong>MAC Authentication</strong> y
-        se pausa la automatización por la duración seleccionada. La regla de horario
-        parental que ya tienes configurada no se modifica.
+        Se quitan las MAC seleccionadas de <strong>MAC Authentication</strong> y se
+        pausa la automatización por la duración elegida. Las reglas parentales
+        activas no se desactivan.
       </p>
+
+      <fieldset class="device-fieldset">
+        <legend>Dispositivos a desbloquear</legend>
+        <div class="device-check-grid" id="unblockDeviceGrid"></div>
+      </fieldset>
 
       <label class="field">
         <span>Tu nombre <em>(obligatorio)</em></span>
@@ -469,7 +659,7 @@
       </label>
       <label class="field">
         <span>Motivo <em>(opcional)</em></span>
-        <textarea id="dialogReason" rows="2" maxlength="300" placeholder="Ej: El proyector se usará para una tarea escolar."></textarea>
+        <textarea id="dialogReason" rows="2" maxlength="300" placeholder="Ej: El equipo se usará para una tarea escolar."></textarea>
       </label>
 
       <fieldset class="duration-fieldset">
@@ -581,14 +771,6 @@
 
       <div class="form-grid">
         <label class="field">
-          <span>Dispositivo</span>
-          <select id="ruleDevice">
-            {% for key, device in devices.items() %}
-            <option value="{{ key }}">{{ device.name }}</option>
-            {% endfor %}
-          </select>
-        </label>
-        <label class="field">
           <span>Nombre de la regla</span>
           <input id="ruleName" type="text" maxlength="60" placeholder="Ej: Noche entre semana">
         </label>
@@ -601,6 +783,15 @@
           <span>Regla habilitada</span>
         </label>
       </div>
+
+      <fieldset class="device-fieldset">
+        <legend>Dispositivos</legend>
+        <div class="device-check-grid" id="ruleDevices"></div>
+        <p class="tiny" id="ruleDeviceHint">
+          Puedes seleccionar varios dispositivos: se crearán reglas equivalentes
+          para cada uno.
+        </p>
+      </fieldset>
 
       <fieldset class="days-fieldset">
         <legend>Días</legend>
@@ -633,6 +824,60 @@
       <div class="dialog__actions">
         <button type="button" class="button button--ghost" id="cancelRuleBtn">Cancelar</button>
         <button type="submit" class="button button--primary" id="saveRuleBtn">Guardar regla</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="discoverDialog" class="dialog dialog--wide">
+    <div class="dialog__head">
+      <div>
+        <p class="eyebrow">Descubrimiento</p>
+        <h3>Dispositivos detectados en el router</h3>
+      </div>
+      <button type="button" class="icon-button" id="closeDiscoverDialogBtn" aria-label="Cerrar">×</button>
+    </div>
+    <div class="discover-toolbar">
+      <label class="field field--inline">
+        <span>Filtrar por nombre, IP o MAC</span>
+        <input id="discoverSearch" type="search" placeholder="Ej: iPad, 192.168.1.50…">
+      </label>
+      <button class="button button--ghost" id="reloadDiscoverBtn" type="button">Buscar de nuevo</button>
+    </div>
+    <p class="tiny">
+      Se muestran primero los equipos conectados. Agregar usa el nombre y la MAC
+      detectados; luego puedes editarlos en la tabla.
+    </p>
+    <div id="discoverResults" class="candidate-list">
+      <p class="empty">Pulsa “Buscar en el router” para comenzar.</p>
+    </div>
+  </dialog>
+
+  <dialog id="deviceDialog" class="dialog">
+    <form method="dialog" id="deviceForm">
+      <div class="dialog__head">
+        <div>
+          <p class="eyebrow">Registro de dispositivos</p>
+          <h3 id="deviceDialogTitle">Agregar dispositivo</h3>
+        </div>
+        <button type="button" class="icon-button" id="closeDeviceDialogBtn" aria-label="Cerrar">×</button>
+      </div>
+      <input type="hidden" id="deviceEditKey">
+      <label class="field">
+        <span>Nombre <em>(obligatorio)</em></span>
+        <input id="deviceName" type="text" maxlength="60" placeholder="Ej: Consola de juegos">
+      </label>
+      <label class="field">
+        <span>Dirección MAC <em>(obligatorio)</em></span>
+        <input id="deviceMac" type="text" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>Tu nombre <em>(obligatorio)</em></span>
+        <input id="deviceDialogActor" type="text" maxlength="80" placeholder="Ej: Juan Pérez">
+      </label>
+      <p class="tiny" id="deviceEditHint"></p>
+      <div class="dialog__actions">
+        <button type="button" class="button button--ghost" id="cancelDeviceDialogBtn">Cancelar</button>
+        <button type="submit" class="button button--primary" id="saveDeviceBtn">Agregar dispositivo</button>
       </div>
     </form>
   </dialog>

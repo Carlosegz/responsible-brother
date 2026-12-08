@@ -24,11 +24,16 @@ def main() -> int:
     config = context.config
     app = create_app(context.service, config)
 
-    if config.automation_enabled:
-        scheduler = Scheduler(context.service)
-        scheduler.start_background()
-    else:
-        LOGGER.warning("La automatización está deshabilitada en config.yaml.")
+    # El scheduler se inicia siempre: aunque la automatización esté apagada,
+    # debe procesar expiraciones y reglas parentales, y debe poder activarse en
+    # caliente desde la pestaña Configuración.
+    scheduler = Scheduler(context.service)
+    scheduler.start_background()
+    if not config.automation_enabled:
+        LOGGER.warning(
+            "La automatización está deshabilitada en la configuración inicial; "
+            "puede activarse desde la web."
+        )
 
     LOGGER.info(
         "Dashboard disponible en http://%s:%s (PIN: %s)",

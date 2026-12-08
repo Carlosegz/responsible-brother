@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Bloquea manualmente el proyector por minutos o por el resto del día."""
+"""Bloquea manualmente uno o varios dispositivos por MAC."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ from app.router import RouterError  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Crea un bloqueo manual del proyector. Por defecto exige que el "
-            "proyector y la tablet estén conectados."
+            "Crea un bloqueo manual por MAC. Por defecto usa el dispositivo "
+            "objetivo y exige que objetivo y monitoreados estén conectados."
         )
     )
     parser.add_argument("--actor", required=True, help="Nombre de quien bloquea.")
@@ -40,6 +40,15 @@ def main() -> int:
         help="Bloquear hasta la medianoche local.",
     )
     parser.add_argument(
+        "--device",
+        action="append",
+        default=None,
+        help=(
+            "Clave del dispositivo a bloquear; puede repetirse. "
+            "Por defecto usa el dispositivo objetivo."
+        ),
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Permite bloquear aunque ambos dispositivos no estén conectados.",
@@ -48,7 +57,9 @@ def main() -> int:
     args = parser.parse_args()
 
     context = build_context(config_path=args.config)
-    router_host = urlparse(context.config.router_base_url).hostname or "192.168.1.1"
+    router_host = (
+        urlparse(context.service.config.router_base_url).hostname or "192.168.1.1"
+    )
     try:
         actor = build_actor(
             args.actor,
@@ -60,6 +71,7 @@ def main() -> int:
             reason=args.reason,
             duration_minutes=args.minutes,
             until_end_of_day=args.rest_of_day,
+            device_keys=args.device,
             require_both_connected=not args.force,
         )
     except ValueError as exc:

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .actors import ActorContext
 from .config import AppConfig, DeviceConfig
@@ -17,6 +20,28 @@ from .router import RouterClient, RouterError
 from .utils import ensure_utc, from_iso, normalize_mac, to_iso, utc_now
 
 LOGGER = logging.getLogger(__name__)
+
+SETTINGS_KEYS = (
+    "automation_enabled",
+    "automation_dry_run",
+    "check_interval_minutes",
+    "block_duration_hours",
+    "target_device",
+    "monitored_devices",
+    "timezone",
+    "mac_auth_ssid_index",
+    "router_base_url",
+    "router_verify_tls",
+    "router_timeout_seconds",
+)
+
+RESTART_REQUIRED_SETTINGS = (
+    "web_host",
+    "web_port",
+    "database_path",
+    "log_path",
+    "log_level",
+)
 
 
 @dataclass
@@ -50,6 +75,7 @@ class AutomationService:
         now_fn: Callable[[], datetime] | None = None,
     ):
         self.config = config
+        self._base_config = config
         self.db = database
         self.router = router
         self._now_fn = now_fn or utc_now
@@ -62,10 +88,739 @@ class AutomationService:
         self._config_device_macs = {
             key: device.mac_normalized for key, device in config.devices.items()
         }
-        self._apply_device_mac_overrides()
+        self._settings_defaults = self._build_settings_defaults(config)
+        self._initialize_devices()
+        self.reload_settings()
         # Fuerza una reconciliación al arrancar para reparar el router si quedó
         # una regla parental activa de una ejecución anterior.
         self.db.set_state("parental_last_reconcile", "")
+
+    # ------------------------------------------------------------------
+    # Dispositivos en SQLite (fuente de verdad)
+    # ------------------------------------------------------------------
+    def _initialize_devices(self) -> None:
+        """Migra config.yaml a la tabla devices la primera vez."""
+        if self.db.get_state("devices_initialized") != "1":
+            legacy_overrides: dict[str, str] = {}
+            for row in self.db.get_device_macs():
+                try:
+                    legacy_overrides[row["device_key"]] = normalize_mac(row["mac"])
+                except (KeyError, ValueError):
+                    continue
+            for key, device in self._base_config.devices.items():
+                mac = legacy_overrides.get(key, device.mac_normalized)
+                try:
+                    self.db.seed_device(
+                        device_key=key,
+                        name=device.name,
+                        mac=mac,
+                        source="config",
+                    )
+                except Exception as exc:  # MAC duplicada en una migración dañada
+                    LOGGER.warning(
+                        "No se pudo migrar el dispositivo %s a SQLite: %s", key, exc
+                    )
+            self.db.set_state("devices_initialized", "1")
+            LOGGER.info("Dispositivos iniciales migrados a SQLite.")
+
+        devices = self._load_devices()
+        if not devices:
+            # Nunca dejar la app sin dispositivos: si la tabla quedó vacía por
+            # una migración fallida, se vuelve a sembrar desde config.yaml.
+            for key, device in self._base_config.devices.items():
+                self.db.seed_device(
+                    device_key=key,
+                    name=device.name,
+                    mac=device.mac_normalized,
+                    source="config",
+                )
+            devices = self._load_devices()
+        self.config = replace(self.config, devices=devices)
+
+    def _load_devices(self) -> dict[str, DeviceConfig]:
+        devices: dict[str, DeviceConfig] = {}
+        for row in self.db.list_devices():
+            try:
+                mac = normalize_mac(row["mac"])
+            except (KeyError, ValueError):
+                LOGGER.warning("MAC inválida en devices: %s", row)
+                continue
+            devices[row["device_key"]] = DeviceConfig(
+                key=row["device_key"],
+                name=row["name"],
+                mac=mac,
+            )
+        return devices
+
+    def _replace_devices(self, devices: dict[str, DeviceConfig]) -> None:
+        # Se reemplaza el diccionario completo: los hilos que estén iterando el
+        # anterior conservan una vista coherente.
+        self.config = replace(self.config, devices=devices)
+
+    def device_mac(self, device_key: str) -> str:
+        return self.config.devices[device_key].mac_normalized
+
+    @staticmethod
+    def _device_key_slug(name: str) -> str:
+        normalized = (
+            unicodedata.normalize("NFKD", name or "")
+            .encode("ascii", "ignore")
+            .decode("ascii")
+            .lower()
+        )
+        slug = re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+        return (slug or "device")[:40]
+
+    def _unique_device_key(self, name: str) -> str:
+        base = self._device_key_slug(name)
+        candidate = base
+        suffix = 2
+        while candidate in self.config.devices:
+            candidate = f"{base[:36]}-{suffix}"
+            suffix += 1
+        return candidate
+
+    def _serialize_device(
+        self, device: DeviceConfig, connectivity: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        connection = connectivity or {}
+        return {
+            "key": device.key,
+            "name": device.name,
+            "mac": device.mac_normalized,
+            "connected": connection.get("connected"),
+            "ip": connection.get("ip"),
+            "band": connection.get("band"),
+        }
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        last_check = self._last_check_devices()
+        return [
+            self._serialize_device(device, last_check.get(key))
+            for key, device in self.config.devices.items()
+        ]
+
+    def _last_check_devices(self) -> dict[str, dict[str, Any]]:
+        raw = self.db.get_state("last_check")
+        if not raw:
+            return {}
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        devices = payload.get("devices")
+        return devices if isinstance(devices, dict) else {}
+
+    def add_device(
+        self,
+        actor: ActorContext,
+        *,
+        name: str,
+        mac: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("El nombre del dispositivo no puede estar vacío.")
+        if len(clean_name) > 60:
+            raise ValueError("El nombre del dispositivo no puede superar 60 caracteres.")
+        normalized = normalize_mac(mac)
+        existing = self.db.get_device_by_mac(normalized)
+        if existing:
+            raise ValueError(
+                f"Esa MAC ya está registrada como {existing['name']} "
+                f"({existing['device_key']})."
+            )
+        key = self._unique_device_key(clean_name)
+        self.db.create_device(
+            device_key=key,
+            name=clean_name,
+            mac=normalized,
+            source=actor.source,
+            created_at=moment,
+        )
+        device = DeviceConfig(key=key, name=clean_name, mac=normalized)
+        updated = dict(self.config.devices)
+        updated[key] = device
+        self._replace_devices(updated)
+        self.db.add_event(
+            event_type="device_add",
+            mac=normalized,
+            device_name=clean_name,
+            trigger="manual",
+            actor_name=actor.name,
+            actor_ip=actor.ip,
+            actor_mac=actor.mac,
+            user_agent=actor.user_agent,
+            source=actor.source,
+            message=f"Dispositivo '{clean_name}' agregado con MAC {normalized}.",
+            created_at=moment,
+        )
+        self.request_immediate_check()
+        LOGGER.info(
+            "Dispositivo %s (%s) agregado por %s.", clean_name, normalized, actor.name
+        )
+        return self._serialize_device(device)
+
+    def update_device(
+        self,
+        actor: ActorContext,
+        *,
+        device_key: str,
+        name: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        device = self.config.devices.get(device_key)
+        if not device:
+            raise ValueError(f"Dispositivo desconocido: {device_key}")
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("El nombre del dispositivo no puede estar vacío.")
+        if len(clean_name) > 60:
+            raise ValueError("El nombre del dispositivo no puede superar 60 caracteres.")
+        self.db.update_device_name(device_key, name=clean_name, updated_at=moment)
+        updated = dict(self.config.devices)
+        updated[device_key] = DeviceConfig(
+            key=device.key, name=clean_name, mac=device.mac_normalized
+        )
+        self._replace_devices(updated)
+        self.db.add_event(
+            event_type="device_update",
+            mac=device.mac_normalized,
+            device_name=clean_name,
+            trigger="manual",
+            actor_name=actor.name,
+            actor_ip=actor.ip,
+            actor_mac=actor.mac,
+            user_agent=actor.user_agent,
+            source=actor.source,
+            message=(
+                f"Dispositivo '{device.name}' renombrado como '{clean_name}'."
+            ),
+            created_at=moment,
+        )
+        return self._serialize_device(updated[device_key])
+
+    def delete_device(
+        self,
+        actor: ActorContext,
+        *,
+        device_key: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        device = self.config.devices.get(device_key)
+        if not device:
+            raise ValueError(f"Dispositivo desconocido: {device_key}")
+        if len(self.config.devices) <= 1:
+            raise ValueError("Debe quedar al menos un dispositivo registrado.")
+        if device_key == self.config.target_device:
+            raise ValueError(
+                "No puedes eliminar el dispositivo objetivo de la automatización. "
+                "Cambia el objetivo en Configuración y vuelve a intentarlo."
+            )
+        mac = device.mac_normalized
+        if any(normalize_mac(block["mac"]) == mac for block in self.db.get_active_blocks()):
+            raise ValueError("El dispositivo tiene un bloqueo activo; termínalo primero.")
+        rules = [
+            rule
+            for rule in self.db.list_parental_rules()
+            if rule["device_key"] == device_key
+        ]
+        if rules:
+            raise ValueError(
+                "El dispositivo tiene reglas parentales. Elimínalas antes de borrarlo."
+            )
+        if device_key in self.config.monitored_devices:
+            values = self._current_settings_values()
+            values["monitored_devices"] = [
+                key for key in values["monitored_devices"] if key != device_key
+            ]
+            if not values["monitored_devices"]:
+                values["monitored_devices"] = [self.config.target_device]
+            self._store_settings(values)
+        self.db.delete_device(device_key)
+        self.db.delete_device_mac(device_key)
+        self.db.delete_device_suppressions(device_key)
+        updated = dict(self.config.devices)
+        updated.pop(device_key, None)
+        self._replace_devices(updated)
+        self.reload_settings()
+        self.db.add_event(
+            event_type="device_delete",
+            mac=mac,
+            device_name=device.name,
+            trigger="manual",
+            actor_name=actor.name,
+            actor_ip=actor.ip,
+            actor_mac=actor.mac,
+            user_agent=actor.user_agent,
+            source=actor.source,
+            message=f"Dispositivo '{device.name}' eliminado del registro.",
+            created_at=moment,
+        )
+        LOGGER.info("Dispositivo %s eliminado por %s.", device.name, actor.name)
+        return {"ok": True, "device_key": device_key, "message": "Dispositivo eliminado."}
+
+    def discover_devices(self, now: datetime | None = None) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        clients = self.router.get_clients()
+        network = self.router.get_network_devices()
+        by_mac: dict[str, dict[str, Any]] = {}
+        for found in network:
+            try:
+                mac = normalize_mac(found.mac)
+            except ValueError:
+                continue
+            by_mac[mac] = {
+                "name": found.name,
+                "ip": found.ip,
+                "mac": mac,
+                "connected": False,
+                "band": None,
+            }
+        for client in clients:
+            mac = normalize_mac(client.mac)
+            item = by_mac.setdefault(
+                mac,
+                {
+                    "name": client.ip or mac,
+                    "ip": client.ip,
+                    "mac": mac,
+                    "connected": False,
+                    "band": None,
+                },
+            )
+            item["connected"] = bool(client.associated)
+            item["band"] = client.band
+            if client.ip and (item.get("ip") in (None, "", item.get("name"))):
+                item["ip"] = client.ip
+
+        added_by_mac = {
+            device.mac_normalized: device for device in self.config.devices.values()
+        }
+        devices: list[dict[str, Any]] = []
+        for item in by_mac.values():
+            registered = added_by_mac.get(item["mac"])
+            devices.append(
+                {
+                    **item,
+                    "already_added": registered is not None,
+                    "device_key": registered.key if registered else None,
+                    "registered_name": registered.name if registered else None,
+                }
+            )
+        connected = sorted(
+            [item for item in devices if item["connected"]],
+            key=lambda item: (item["name"] or "").lower(),
+        )
+        network_only = sorted(
+            [item for item in devices if not item["connected"]],
+            key=lambda item: (item["name"] or "").lower(),
+        )
+        return {
+            "checked_at": to_iso(moment),
+            "connected": connected,
+            "network": network_only,
+            "devices": devices,
+        }
+
+    # ------------------------------------------------------------------
+    # Configuración interactiva (SQLite sobre config.yaml)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_settings_defaults(config: AppConfig) -> dict[str, Any]:
+        return {
+            "automation_enabled": config.automation_enabled,
+            "automation_dry_run": config.automation_dry_run,
+            "check_interval_minutes": config.check_interval_minutes,
+            "block_duration_hours": config.block_duration_hours,
+            "target_device": config.target_device,
+            "monitored_devices": list(config.monitored_devices),
+            "timezone": config.timezone_name,
+            "mac_auth_ssid_index": config.mac_auth_ssid_index,
+            "router_base_url": config.router_base_url,
+            "router_verify_tls": config.router_verify_tls,
+            "router_timeout_seconds": config.router_timeout_seconds,
+        }
+
+    @staticmethod
+    def _coerce_bool(value: Any, name: str) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in {"1", "true", "yes", "si", "sí", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+        raise ValueError(f"El valor de {name} debe ser booleano.")
+
+    @staticmethod
+    def _coerce_int(value: Any, name: str, minimum: int, maximum: int) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"El valor de {name} debe ser un entero.")
+        try:
+            result = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"El valor de {name} debe ser un entero.") from exc
+        if result < minimum or result > maximum:
+            raise ValueError(
+                f"El valor de {name} debe estar entre {minimum} y {maximum}."
+            )
+        return result
+
+    @staticmethod
+    def _coerce_float(
+        value: Any, name: str, minimum: float, maximum: float
+    ) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"El valor de {name} debe ser numérico.")
+        try:
+            result = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"El valor de {name} debe ser numérico.") from exc
+        if result < minimum or result > maximum:
+            raise ValueError(
+                f"El valor de {name} debe estar entre {minimum:g} y {maximum:g}."
+            )
+        return result
+
+    def _normalize_settings(
+        self,
+        raw: dict[str, Any],
+        *,
+        fallback: bool = False,
+        base: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        values = dict(base) if base is not None else dict(self._current_settings_values())
+        if isinstance(values.get("monitored_devices"), (list, tuple)):
+            values["monitored_devices"] = list(values["monitored_devices"])
+        for key, value in raw.items():
+            if key not in SETTINGS_KEYS:
+                if fallback:
+                    LOGGER.warning("Configuración desconocida ignorada: %s", key)
+                    continue
+                raise ValueError(f"Configuración desconocida: {key}")
+            try:
+                if key in {"automation_enabled", "automation_dry_run", "router_verify_tls"}:
+                    values[key] = self._coerce_bool(value, key)
+                elif key == "check_interval_minutes":
+                    values[key] = self._coerce_int(value, key, 1, 1440)
+                elif key == "mac_auth_ssid_index":
+                    values[key] = self._coerce_int(value, key, 0, 3)
+                elif key == "block_duration_hours":
+                    values[key] = self._coerce_float(value, key, 0.1, 168.0)
+                elif key == "router_timeout_seconds":
+                    values[key] = self._coerce_float(value, key, 5.0, 120.0)
+                elif key == "monitored_devices":
+                    if isinstance(value, str):
+                        items = [item.strip() for item in value.split(",")]
+                    elif isinstance(value, (list, tuple, set)):
+                        items = [str(item).strip() for item in value]
+                    else:
+                        raise ValueError(
+                            "monitored_devices debe ser una lista de dispositivos."
+                        )
+                    values[key] = [item for item in items if item]
+                else:
+                    values[key] = str(value).strip()
+            except ValueError:
+                if fallback:
+                    LOGGER.warning(
+                        "Valor inválido en settings para %s=%r; se usa el valor actual.",
+                        key,
+                        value,
+                    )
+                    continue
+                raise
+
+        if not isinstance(values.get("monitored_devices"), list):
+            values["monitored_devices"] = list(self.config.monitored_devices)
+        # Deduplicar y validar contra la tabla de dispositivos.
+        valid_monitored: list[str] = []
+        invalid_monitored: list[str] = []
+        for key in values["monitored_devices"]:
+            if key in self.config.devices:
+                if key not in valid_monitored:
+                    valid_monitored.append(key)
+            elif key not in invalid_monitored:
+                invalid_monitored.append(key)
+        if invalid_monitored and not fallback:
+            raise ValueError(
+                "Dispositivos monitoreados desconocidos: "
+                + ", ".join(invalid_monitored)
+            )
+        target = values.get("target_device")
+        if target not in self.config.devices:
+            if not fallback:
+                raise ValueError("Selecciona un dispositivo objetivo válido.")
+            target = (
+                self.config.target_device
+                if self.config.target_device in self.config.devices
+                else next(iter(self.config.devices))
+            )
+        values["target_device"] = target
+        if target not in valid_monitored:
+            valid_monitored.append(target)
+        if not valid_monitored:
+            valid_monitored = [target]
+        values["monitored_devices"] = valid_monitored
+
+        tz_name = str(values.get("timezone") or "").strip()
+        try:
+            ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            if fallback:
+                LOGGER.warning("Zona horaria inválida en settings: %r", tz_name)
+                tz_name = self.config.timezone_name
+                values["timezone"] = tz_name
+            else:
+                raise ValueError(
+                    f"Zona horaria inválida: {tz_name!r}. "
+                    "Instala 'tzdata' si estás en Windows."
+                )
+
+        base_url = str(values.get("router_base_url") or "").strip().rstrip("/")
+        if not base_url.startswith(("https://", "http://")):
+            if fallback:
+                base_url = self.config.router_base_url
+                values["router_base_url"] = base_url
+            else:
+                raise ValueError("router_base_url debe iniciar con https:// o http://.")
+        else:
+            values["router_base_url"] = base_url
+        return values
+
+    def _current_settings_values(self) -> dict[str, Any]:
+        return {
+            "automation_enabled": self.config.automation_enabled,
+            "automation_dry_run": self.config.automation_dry_run,
+            "check_interval_minutes": self.config.check_interval_minutes,
+            "block_duration_hours": self.config.block_duration_hours,
+            "target_device": self.config.target_device,
+            "monitored_devices": list(self.config.monitored_devices),
+            "timezone": self.config.timezone_name,
+            "mac_auth_ssid_index": self.config.mac_auth_ssid_index,
+            "router_base_url": self.config.router_base_url,
+            "router_verify_tls": self.config.router_verify_tls,
+            "router_timeout_seconds": self.config.router_timeout_seconds,
+        }
+
+    @staticmethod
+    def _settings_storage(values: dict[str, Any]) -> dict[str, str]:
+        stored: dict[str, str] = {}
+        for key in SETTINGS_KEYS:
+            value = values.get(key)
+            if isinstance(value, bool):
+                stored[key] = "1" if value else "0"
+            elif isinstance(value, (list, tuple)):
+                stored[key] = json.dumps(list(value), ensure_ascii=False)
+            else:
+                stored[key] = str(value)
+        return stored
+
+    def _store_settings(self, values: dict[str, Any]) -> None:
+        self.db.set_settings(self._settings_storage(values))
+
+    def reload_settings(self) -> None:
+        """Recarga los overrides de SQLite y reconfigura los servicios vivos."""
+        stored = self.db.get_settings()
+        raw: dict[str, Any] = {}
+        for key in SETTINGS_KEYS:
+            if key not in stored:
+                continue
+            value = stored[key]
+            if key == "monitored_devices":
+                try:
+                    raw[key] = json.loads(value)
+                except (TypeError, ValueError):
+                    raw[key] = []
+            else:
+                raw[key] = value
+        values = self._normalize_settings(
+            raw, fallback=True, base=self._settings_defaults
+        )
+        try:
+            tz = ZoneInfo(values["timezone"])
+        except (ZoneInfoNotFoundError, ValueError):
+            tz = self._base_config.timezone
+            values["timezone"] = self._base_config.timezone_name
+        previous = self.config
+        self.config = replace(
+            self.config,
+            automation_enabled=values["automation_enabled"],
+            automation_dry_run=values["automation_dry_run"],
+            check_interval_minutes=values["check_interval_minutes"],
+            block_duration_hours=values["block_duration_hours"],
+            target_device=values["target_device"],
+            monitored_devices=tuple(values["monitored_devices"]),
+            timezone_name=values["timezone"],
+            timezone=tz,
+            mac_auth_ssid_index=values["mac_auth_ssid_index"],
+            router_base_url=values["router_base_url"],
+            router_verify_tls=values["router_verify_tls"],
+            router_timeout_seconds=values["router_timeout_seconds"],
+        )
+        self.mac_auth.ssid_index = self.config.mac_auth_ssid_index
+        configure = getattr(self.router, "configure", None)
+        if callable(configure):
+            try:
+                configure(
+                    base_url=self.config.router_base_url,
+                    verify_tls=self.config.router_verify_tls,
+                    timeout=self.config.router_timeout_seconds,
+                )
+            except Exception:
+                LOGGER.exception("No se pudo reconfigurar el cliente del router.")
+        if (
+            previous.check_interval_minutes != self.config.check_interval_minutes
+            or previous.automation_enabled != self.config.automation_enabled
+        ):
+            LOGGER.info(
+                "Configuración recargada: automatización=%s, intervalo=%s min.",
+                self.config.automation_enabled,
+                self.config.check_interval_minutes,
+            )
+
+    def get_settings_payload(self) -> dict[str, Any]:
+        stored = self.db.get_settings()
+        readonly = {
+            "web_host": self._base_config.web_host,
+            "web_port": self._base_config.web_port,
+            "database_path": str(self._base_config.db_path),
+            "log_path": str(self._base_config.log_path),
+            "log_level": self._base_config.log_level,
+            "dashboard_pin_enabled": bool(self._base_config.dashboard_pin),
+            "router_password_configured": bool(self._base_config.router_password),
+        }
+        return {
+            "values": self._current_settings_values(),
+            "defaults": {
+                **self._settings_defaults,
+                "monitored_devices": list(self._settings_defaults["monitored_devices"]),
+            },
+            "overrides": sorted(key for key in stored if key in SETTINGS_KEYS),
+            "editable_keys": list(SETTINGS_KEYS),
+            "readonly": readonly,
+            "restart_required": {
+                key: readonly[key] for key in RESTART_REQUIRED_SETTINGS
+            },
+            "devices": self.list_devices(),
+            "meta": {
+                "config_path": str(self._base_config.base_dir / "config.yaml"),
+                "timezone": self.config.timezone_name,
+                "using_sqlite_overrides": bool(
+                    [key for key in stored if key in SETTINGS_KEYS]
+                ),
+            },
+        }
+
+    def update_settings(
+        self,
+        actor: ActorContext,
+        changes: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        allowed = set(SETTINGS_KEYS)
+        unknown = sorted(set(changes) - allowed)
+        if unknown:
+            raise ValueError(
+                "Configuración desconocida o de solo lectura: " + ", ".join(unknown)
+            )
+        merged = {**self._current_settings_values(), **changes}
+        values = self._normalize_settings(merged)
+
+        requested_ssid = int(values["mac_auth_ssid_index"])
+        if requested_ssid != self.config.mac_auth_ssid_index:
+            if (
+                self.mac_auth.managed_macs()
+                or self.db.get_active_blocks()
+                or self._parental_desired_macs(moment)
+            ):
+                raise ValueError(
+                    "No se puede cambiar mac_auth.ssid_index mientras haya "
+                    "bloqueos o reglas parentales activas. Termínalos primero."
+                )
+
+        changed = [
+            key
+            for key in SETTINGS_KEYS
+            if self._current_settings_values().get(key) != values.get(key)
+        ]
+        self._store_settings(values)
+        self.reload_settings()
+        self.request_immediate_check()
+        self.db.add_event(
+            event_type="settings_change",
+            trigger="manual",
+            actor_name=actor.name,
+            actor_ip=actor.ip,
+            actor_mac=actor.mac,
+            user_agent=actor.user_agent,
+            source=actor.source,
+            message=(
+                "Configuración actualizada: "
+                + (", ".join(changed) if changed else "sin cambios efectivos")
+                + "."
+            ),
+            created_at=moment,
+        )
+        LOGGER.info(
+            "Configuración actualizada por %s: %s.",
+            actor.name,
+            ", ".join(changed) if changed else "sin cambios",
+        )
+        return {
+            "ok": True,
+            "changed": changed,
+            "settings": self.get_settings_payload(),
+            "message": (
+                "Configuración guardada y aplicada."
+                if changed
+                else "Configuración guardada; no hubo cambios efectivos."
+            ),
+        }
+
+    def reset_settings(
+        self, actor: ActorContext, *, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """Descarta los overrides de SQLite y vuelve a config.yaml."""
+        moment = ensure_utc(now or self.now_utc())
+        self.db.clear_settings()
+        self.reload_settings()
+        self.request_immediate_check()
+        self.db.add_event(
+            event_type="settings_change",
+            trigger="manual",
+            actor_name=actor.name,
+            actor_ip=actor.ip,
+            actor_mac=actor.mac,
+            user_agent=actor.user_agent,
+            source=actor.source,
+            message="Configuración restablecida desde config.yaml.",
+            created_at=moment,
+        )
+        LOGGER.info("Configuración restablecida desde config.yaml por %s.", actor.name)
+        return {
+            "ok": True,
+            "settings": self.get_settings_payload(),
+            "message": "Configuración restablecida desde config.yaml.",
+        }
+
+    def request_immediate_check(self) -> None:
+        self.db.set_state("check_requested", "1")
+
+    def consume_immediate_check(self) -> bool:
+        if self.db.get_state("check_requested") == "1":
+            self.db.set_state("check_requested", "")
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Utilidades de fecha
@@ -88,30 +843,6 @@ class AutomationService:
         return datetime.combine(tomorrow, time.min, tzinfo=self.config.timezone).astimezone(
             timezone.utc
         )
-
-    def _apply_device_mac_overrides(self) -> None:
-        """Aplica las MAC vigentes guardadas en SQLite sobre config.yaml."""
-        for row in self.db.get_device_macs():
-            key = row["device_key"]
-            if key not in self.config.devices:
-                continue
-            try:
-                mac = normalize_mac(row["mac"])
-            except ValueError:
-                LOGGER.warning("MAC inválida en device_macs para %s: %s", key, row["mac"])
-                continue
-            current = self.config.devices[key]
-            if current.mac_normalized == mac:
-                continue
-            self.config.devices[key] = DeviceConfig(
-                key=current.key, name=current.name, mac=mac
-            )
-            LOGGER.info(
-                "MAC de %s cargada desde SQLite: %s (config.yaml: %s).",
-                current.name,
-                mac,
-                current.mac_normalized,
-            )
 
     def device_mac(self, device_key: str) -> str:
         return self.config.devices[device_key].mac_normalized
@@ -409,8 +1140,11 @@ class AutomationService:
                 ensure_ascii=False,
             ),
         )
-        # Evita re-bloquear de inmediato: deja libre al menos un intervalo de chequeo.
-        self._set_autoblock_cooldown(moment)
+        # Evita re-bloquear de inmediato solo si el bloqueo era del objetivo
+        # automático. Un bloqueo de otro dispositivo no debe frenar al objetivo.
+        target_mac = self.config.target.mac_normalized
+        if any(normalize_mac(block["mac"]) == target_mac for block in expired_blocks):
+            self._set_autoblock_cooldown(moment)
         LOGGER.info(
             "Bloqueos expirados: %s.", ", ".join(str(b["id"]) for b in expired_blocks)
         )
@@ -570,7 +1304,7 @@ class AutomationService:
                 both_connected=False,
                 devices={},
                 action="disabled",
-                message="La automatización está deshabilitada en config.yaml.",
+                message="La automatización está deshabilitada en la configuración.",
             )
             self._set_last_check(result)
             return result.to_dict()
@@ -595,8 +1329,19 @@ class AutomationService:
             self._set_last_check(result)
             return result.to_dict()
 
-        active = self.db.get_active_block()
-        suppression = self.db.get_active_suppression(moment)
+        target_mac = self.config.target.mac_normalized
+        active_blocks = self.db.get_active_blocks()
+        active_target = next(
+            (
+                block
+                for block in active_blocks
+                if normalize_mac(block["mac"]) == target_mac
+            ),
+            None,
+        )
+        suppression = self.db.get_active_suppression(
+            moment, device_key=self.config.target_device
+        )
 
         try:
             clients = self.router.get_clients()
@@ -628,8 +1373,11 @@ class AutomationService:
             self._set_last_check(result)
             return result.to_dict()
 
-        if active:
-            message = "Ya existe un bloqueo activo; se espera su expiración."
+        if active_target:
+            message = (
+                f"Ya existe un bloqueo activo para {self.config.target.name}; "
+                "se espera su expiración."
+            )
             error = None
             if not use_dry_run:
                 try:
@@ -649,7 +1397,7 @@ class AutomationService:
                 devices=devices,
                 action="active_block",
                 message=message,
-                block_id=int(active["id"]),
+                block_id=int(active_target["id"]),
                 error=error,
             )
             self._set_last_check(result)
@@ -797,6 +1545,37 @@ class AutomationService:
     # ------------------------------------------------------------------
     # Acciones manuales
     # ------------------------------------------------------------------
+    def _resolve_device_keys(
+        self, device_keys: Iterable[str] | None
+    ) -> list[str]:
+        if device_keys is None:
+            return [self.config.target_device]
+        if isinstance(device_keys, str):
+            candidates: Iterable[str] = [device_keys]
+        else:
+            candidates = device_keys
+        result: list[str] = []
+        for raw_key in candidates:
+            key = str(raw_key or "").strip()
+            if not key:
+                continue
+            if key not in self.config.devices:
+                raise ValueError(f"Dispositivo desconocido: {key}")
+            if key not in result:
+                result.append(key)
+        if not result:
+            raise ValueError("Selecciona al menos un dispositivo.")
+        return result
+
+    def _active_block_for_mac(
+        self, active_blocks: list[dict[str, Any]], mac: str
+    ) -> Optional[dict[str, Any]]:
+        normalized = normalize_mac(mac)
+        for block in active_blocks:
+            if normalize_mac(block["mac"]) == normalized:
+                return block
+        return None
+
     def manual_block(
         self,
         actor: ActorContext,
@@ -804,28 +1583,21 @@ class AutomationService:
         *,
         duration_minutes: int | None = None,
         until_end_of_day: bool = False,
-        require_both_connected: bool = True,
+        device_keys: Iterable[str] | None = None,
+        require_both_connected: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
         self._validate_manual_duration(duration_minutes, until_end_of_day)
-
-        active = self.db.get_active_block()
-        if active:
-            return {
-                "ok": True,
-                "already_active": True,
-                "block_id": active["id"],
-                "planned_end_local": self.format_local(active["planned_end_at"]),
-                "message": "Ya existe un bloqueo activo.",
-            }
+        keys = self._resolve_device_keys(device_keys)
 
         if require_both_connected:
-            devices, both_connected = self.get_connected_devices()
+            _, both_connected = self.get_connected_devices()
             if not both_connected:
                 raise ValueError(
-                    "El proyector y la tablet no están conectados en este momento. "
-                    "El bloqueo manual solo se permite cuando ambos están activos."
+                    "Los dispositivos monitoreados no están conectados todos en "
+                    "este momento. El bloqueo manual con esa validación solo se "
+                    "permite cuando el objetivo y los monitoreados están activos."
                 )
 
         if until_end_of_day:
@@ -838,39 +1610,84 @@ class AutomationService:
             planned_end = moment + timedelta(hours=self.config.block_duration_hours)
             duration_label = f"por {self.config.block_duration_hours:g} horas"
 
+        active_blocks = self.db.get_active_blocks()
+        skipped: list[dict[str, Any]] = []
+        pending: list[DeviceConfig] = []
+        for key in keys:
+            device = self.config.devices[key]
+            active = self._active_block_for_mac(active_blocks, device.mac_normalized)
+            if active:
+                skipped.append(
+                    {
+                        "key": key,
+                        "name": device.name,
+                        "block_id": int(active["id"]),
+                    }
+                )
+            else:
+                pending.append(device)
+
+        if not pending:
+            first = skipped[0]
+            return {
+                "ok": True,
+                "already_active": True,
+                "block_id": first["block_id"],
+                "block_ids": [item["block_id"] for item in skipped],
+                "devices": skipped,
+                "skipped_active": skipped,
+                "planned_end_local": self.format_local(planned_end),
+                "duration_label": duration_label,
+                "message": "Los dispositivos seleccionados ya tienen un bloqueo activo.",
+            }
+
+        desired = self._desired_macs(moment) | {
+            device.mac_normalized for device in pending
+        }
         router_result = self.mac_auth.reconcile(
-            self._desired_macs(moment) | {self.config.target.mac_normalized},
+            desired,
             reason="bloqueo manual",
             now=moment,
         )
+        created: list[dict[str, Any]] = []
         try:
-            block_id = self.db.create_block(
-                mac=self.config.target.mac_normalized,
-                device_name=self.config.target.name,
-                started_at=moment,
-                planned_end_at=planned_end,
-                trigger="manual",
-                router_rule_name=f"MAC_AUTH_SSID{self.config.mac_auth_ssid_index}",
-                router_state=json.dumps(router_result, ensure_ascii=False),
-                details=f"{actor.as_details()}; duración={duration_label}",
-            )
-            base_message = reason or "Bloqueo manual solicitado."
-            message = f"{base_message} ({duration_label})"
-            self.db.add_event(
-                event_type="block",
-                block_id=block_id,
-                mac=self.config.target.mac_normalized,
-                device_name=self.config.target.name,
-                trigger="manual",
-                actor_name=actor.name,
-                actor_ip=actor.ip,
-                actor_mac=actor.mac,
-                user_agent=actor.user_agent,
-                source=actor.source,
-                message=message,
-                created_at=moment,
-            )
+            for device in pending:
+                block_id = self.db.create_block(
+                    mac=device.mac_normalized,
+                    device_name=device.name,
+                    started_at=moment,
+                    planned_end_at=planned_end,
+                    trigger="manual",
+                    router_rule_name=f"MAC_AUTH_SSID{self.config.mac_auth_ssid_index}",
+                    router_state=json.dumps(router_result, ensure_ascii=False),
+                    details=f"{actor.as_details()}; duración={duration_label}",
+                )
+                created.append(
+                    {"key": device.key, "name": device.name, "block_id": block_id}
+                )
+                base_message = reason or "Bloqueo manual solicitado."
+                self.db.add_event(
+                    event_type="block",
+                    block_id=block_id,
+                    mac=device.mac_normalized,
+                    device_name=device.name,
+                    trigger="manual",
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"{base_message} ({duration_label})",
+                    created_at=moment,
+                )
         except Exception:
+            for item in created:
+                self.db.end_block(
+                    int(item["block_id"]),
+                    ended_at=moment,
+                    reason="db_error",
+                    details="Revertido por fallo de base de datos.",
+                )
             try:
                 self._reconcile_mac_auth(
                     moment, reason="reversión por fallo de BD manual"
@@ -881,16 +1698,28 @@ class AutomationService:
                 )
             raise
         self.db.set_state("autoblock_cooldown_until", "")
+        names = ", ".join(item["name"] for item in created)
+        message = f"{names} bloqueado(s) {duration_label}."
+        if skipped:
+            message += " " + ", ".join(
+                f"{item['name']} ya estaba bloqueado" for item in skipped
+            ) + "."
         LOGGER.info(
-            "Bloqueo manual %s creado por %s (%s).", block_id, actor.name, duration_label
+            "Bloqueo manual creado por %s para %s (%s).",
+            actor.name,
+            names,
+            duration_label,
         )
         return {
             "ok": True,
             "already_active": False,
-            "block_id": block_id,
+            "block_id": created[0]["block_id"],
+            "block_ids": [item["block_id"] for item in created],
+            "devices": created,
+            "skipped_active": skipped,
             "planned_end_local": self.format_local(planned_end),
             "duration_label": duration_label,
-            "message": f"{self.config.target.name} bloqueado {duration_label}.",
+            "message": message,
         }
 
     def unblock_for_day(
@@ -900,19 +1729,34 @@ class AutomationService:
         *,
         duration_minutes: int | None = None,
         until_end_of_day: bool = False,
+        device_keys: Iterable[str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Levanta el bloqueo y evita nuevos bloqueos por el tiempo elegido.
+        """Levanta bloqueos y aplica una supresión por dispositivo.
 
-        Sin argumentos de duración mantiene el comportamiento histórico:
-        levantar el bloqueo por el resto del día local.
+        Sin device_keys levanta todos los bloqueos activos; si no hay ninguno,
+        usa el dispositivo objetivo de la automatización.
         """
         moment = ensure_utc(now or self.now_utc())
         self._validate_manual_duration(duration_minutes, until_end_of_day)
         local_date = self.local_now(moment).date().isoformat()
-        active = self.db.get_active_block()
+        active_blocks = self.db.get_active_blocks()
+        active_by_mac: dict[str, dict[str, Any]] = {}
+        for block in active_blocks:
+            active_by_mac.setdefault(normalize_mac(block["mac"]), block)
 
-        if until_end_of_day:
+        if device_keys is None:
+            keys = [
+                key
+                for key, device in self.config.devices.items()
+                if device.mac_normalized in active_by_mac
+            ]
+            if not keys:
+                keys = [self.config.target_device]
+        else:
+            keys = self._resolve_device_keys(device_keys)
+
+        if until_end_of_day or duration_minutes is None:
             suppression_until = self.next_local_midnight(moment)
             duration_label = "por el resto del día"
             suppression_mode = "rest_of_day"
@@ -925,40 +1769,49 @@ class AutomationService:
             duration_label = "por el resto del día"
             suppression_mode = "rest_of_day"
 
-        still_blocked_by_parental = False
-        if active:
-            desired_without_block = self._desired_macs(
-                moment, exclude_block_ids={int(active["id"])}
+        selected_blocks = [
+            active_by_mac[self.config.devices[key].mac_normalized]
+            for key in keys
+            if self.config.devices[key].mac_normalized in active_by_mac
+        ]
+        selected_ids = {int(block["id"]) for block in selected_blocks}
+        desired_without = self._desired_macs(
+            moment, exclude_block_ids=selected_ids
+        )
+        parental_by_key = {
+            key: self.config.devices[key].mac_normalized in desired_without
+            for key in keys
+        }
+        try:
+            self.mac_auth.reconcile(
+                desired_without,
+                reason="desbloqueo manual",
+                now=moment,
             )
-            still_blocked_by_parental = (
-                normalize_mac(active["mac"]) in desired_without_block
+        except RouterError as exc:
+            self._set_error(
+                f"No se pudo levantar el bloqueo manualmente: {exc}", moment
             )
-            try:
-                self.mac_auth.reconcile(
-                    desired_without_block,
-                    reason="desbloqueo manual",
-                    now=moment,
-                )
-            except RouterError as exc:
-                self._set_error(
-                    f"No se pudo levantar el bloqueo manualmente: {exc}", moment
-                )
-                raise
+            raise
 
+        ended_ids: list[int] = []
+        for block in selected_blocks:
+            block_id = int(block["id"])
             self.db.end_block(
-                int(active["id"]),
+                block_id,
                 ended_at=moment,
                 reason="manual",
                 details=f"{actor.as_details()}; desbloqueo {duration_label}",
             )
+            ended_ids.append(block_id)
             message = reason or f"Bloqueo levantado manualmente {duration_label}."
-            if still_blocked_by_parental:
+            if parental_by_key.get(self._device_key_for_mac(block["mac"])):
                 message += " Una regla parental sigue bloqueando este dispositivo."
             self.db.add_event(
                 event_type="unblock",
-                block_id=int(active["id"]),
-                mac=active["mac"],
-                device_name=active.get("device_name"),
+                block_id=block_id,
+                mac=block["mac"],
+                device_name=block.get("device_name"),
                 trigger="manual",
                 actor_name=actor.name,
                 actor_ip=actor.ip,
@@ -968,13 +1821,15 @@ class AutomationService:
                 message=message,
                 created_at=moment,
             )
-            event_type = "unblock"
-            block_id = int(active["id"])
-        else:
+
+        for key in keys:
+            device = self.config.devices[key]
+            if device.mac_normalized in active_by_mac:
+                continue
             self.db.add_event(
                 event_type="manual_skip",
-                mac=self.config.target.mac_normalized,
-                device_name=self.config.target.name,
+                mac=device.mac_normalized,
+                device_name=device.name,
                 trigger="manual",
                 actor_name=actor.name,
                 actor_ip=actor.ip,
@@ -983,46 +1838,61 @@ class AutomationService:
                 source=actor.source,
                 message=(
                     reason
-                    or f"No había bloqueo activo; se desactiva la automatización {duration_label}."
+                    or "No había bloqueo activo; se pausa la automatización "
+                    f"{duration_label} para este dispositivo."
                 ),
                 created_at=moment,
             )
-            event_type = "manual_skip"
-            block_id = None
 
-        self.db.create_suppression(
-            suppression_date=local_date,
-            suppress_until=suppression_until,
-            reason=reason,
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            created_at=moment,
+        for key in keys:
+            self.db.create_suppression(
+                device_key=key,
+                suppression_date=local_date,
+                suppress_until=suppression_until,
+                reason=reason,
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                created_at=moment,
+            )
+
+        parental_still = any(parental_by_key.values())
+        names = ", ".join(self.config.devices[key].name for key in keys)
+        message = (
+            f"Desbloqueo {duration_label} aplicado a {names}. "
+            "La automatización se reanudará al terminar ese plazo."
         )
+        if parental_still:
+            message += " Algún dispositivo sigue bloqueado por una regla parental."
         LOGGER.info(
-            "Desbloqueo manual por %s; supresión %s hasta %s.",
+            "Desbloqueo manual por %s para %s; supresión %s hasta %s.",
             actor.name,
+            names,
             duration_label,
             self.format_local(suppression_until),
         )
-        message = (
-            f"Bloqueo levantado {duration_label}. "
-            "La automatización se reanudará al terminar ese plazo."
-        )
-        if still_blocked_by_parental:
-            message += " El dispositivo sigue bloqueado por una regla parental."
         return {
             "ok": True,
-            "event_type": event_type,
-            "block_id": block_id,
+            "event_type": "unblock" if ended_ids else "manual_skip",
+            "block_id": ended_ids[0] if ended_ids else None,
+            "block_ids": ended_ids,
+            "device_keys": keys,
             "suppression_mode": suppression_mode,
             "duration_label": duration_label,
             "suppressed_until_local": self.format_local(suppression_until),
-            "parental_still_blocking": still_blocked_by_parental,
+            "parental_still_blocking": parental_still,
+            "parental_by_device": parental_by_key,
             "message": message,
         }
+
+    def _device_key_for_mac(self, mac: str) -> str | None:
+        normalized = normalize_mac(mac)
+        for key, device in self.config.devices.items():
+            if device.mac_normalized == normalized:
+                return key
+        return None
 
     # ------------------------------------------------------------------
     # Edición / programación del bloqueo activo
@@ -1099,7 +1969,11 @@ class AutomationService:
                 reason="edited_now",
                 details=f"{actor.as_details()}; terminado ahora",
             )
-            cooldown_until = self._set_autoblock_cooldown(moment)
+            cooldown_until = (
+                self._set_autoblock_cooldown(moment)
+                if target_mac == self.config.target.mac_normalized
+                else None
+            )
             message = "Bloqueo terminado ahora."
             if still_parental:
                 message += " Una regla parental sigue bloqueando este dispositivo."
@@ -1181,11 +2055,17 @@ class AutomationService:
         }
 
     # ------------------------------------------------------------------
-    # Descubrimiento y cambio de MAC de la tablet
+    # Descubrimiento y cambio de MAC por dispositivo
     # ------------------------------------------------------------------
+    def _default_device_key(self, preferred: str = "tablet") -> str:
+        if preferred in self.config.devices:
+            return preferred
+        return next(iter(self.config.devices))
+
     def find_mac_candidates(
-        self, device_key: str = "tablet", now: datetime | None = None
+        self, device_key: str | None = None, now: datetime | None = None
     ) -> dict[str, Any]:
+        device_key = device_key or self._default_device_key()
         if device_key not in self.config.devices:
             raise ValueError(f"Dispositivo desconocido: {device_key}")
         moment = ensure_utc(now or self.now_utc())
@@ -1205,15 +2085,29 @@ class AutomationService:
         if connected:
             return result
 
+        tokens = [
+            token
+            for token in re.split(r"[^a-z0-9]+", device.name.lower())
+            if len(token) >= 3
+        ]
+        registered = {
+            item.mac_normalized: item.name
+            for item in self.config.devices.values()
+            if item.key != device_key
+        }
         network_devices = self.router.get_network_devices()
         for found in network_devices:
-            matches = "ipad" in found.name.lower()
+            lower_name = found.name.lower()
+            matches = "ipad" in lower_name or any(
+                token in lower_name for token in tokens
+            )
             item = {
                 "name": found.name,
                 "ip": found.ip,
                 "mac": found.mac,
                 "matches": matches,
                 "is_current": found.mac == device.mac_normalized,
+                "registered_as": registered.get(found.mac),
             }
             result["devices"].append(item)
             if matches and found.mac != device.mac_normalized:
@@ -1239,6 +2133,12 @@ class AutomationService:
         old_mac = current.mac_normalized
         if normalized == old_mac:
             raise ValueError("La MAC indicada es la misma que ya está configurada.")
+        duplicate = self.db.get_device_by_mac(normalized)
+        if duplicate and duplicate["device_key"] != device_key:
+            raise ValueError(
+                f"Esa MAC ya está registrada como {duplicate['name']} "
+                f"({duplicate['device_key']})."
+            )
 
         change_id = self.db.record_mac_change(
             device_key=device_key,
@@ -1254,9 +2154,17 @@ class AutomationService:
             reason=reason,
             created_at=moment,
         )
-        self.config.devices[device_key] = DeviceConfig(
+        self.db.update_device(
+            device_key,
+            name=current.name,
+            mac=normalized,
+            updated_at=moment,
+        )
+        updated_devices = dict(self.config.devices)
+        updated_devices[device_key] = DeviceConfig(
             key=current.key, name=current.name, mac=normalized
         )
+        self._replace_devices(updated_devices)
 
         for block in self.db.get_active_blocks():
             if normalize_mac(block["mac"]) == old_mac:
@@ -1327,9 +2235,10 @@ class AutomationService:
         }
 
     def get_mac_management(
-        self, device_key: str = "tablet", now: datetime | None = None
+        self, device_key: str | None = None, now: datetime | None = None
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
+        device_key = device_key or self._default_device_key()
         if device_key not in self.config.devices:
             raise ValueError(f"Dispositivo desconocido: {device_key}")
         device = self.config.devices[device_key]
@@ -1391,13 +2300,18 @@ class AutomationService:
             }
             for change in reversed(device_changes[-20:])
         ]
+        config_mac = self._config_device_macs.get(device_key)
+        if config_mac is None:
+            try:
+                config_mac = normalize_mac(changes[0]["old_mac"]) if changes else None
+            except (KeyError, ValueError):
+                config_mac = None
+            config_mac = config_mac or device.mac_normalized
         return {
             "device_key": device_key,
             "device_name": device.name,
             "current_mac": device.mac_normalized,
-            "config_mac": self._config_device_macs.get(
-                device_key, device.mac_normalized
-            ),
+            "config_mac": config_mac,
             "has_override": override is not None,
             "connected": connected,
             "can_detect": connected is False,
@@ -1509,6 +2423,77 @@ class AutomationService:
             "updated_at_local": self.format_local(rule.get("updated_at")),
         }
 
+    def create_parental_rules(
+        self,
+        actor: ActorContext,
+        *,
+        device_keys: Iterable[str],
+        name: str,
+        days: Iterable[int],
+        start_minute: int,
+        end_minute: int,
+        enabled: bool = True,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        moment = ensure_utc(now or self.now_utc())
+        if isinstance(device_keys, str):
+            candidates: Iterable[str] = [device_keys]
+        else:
+            candidates = device_keys
+        keys: list[str] = []
+        for raw_key in candidates:
+            key = str(raw_key or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            raise ValueError("Selecciona al menos un dispositivo.")
+        clean_name = ""
+        clean_days: list[int] = []
+        start = end = 0
+        for key in keys:
+            clean_name, clean_days, start, end = self._validate_parental_payload(
+                device_key=key,
+                name=name,
+                days=days,
+                start_minute=start_minute,
+                end_minute=end_minute,
+                devices=self.config.devices,
+            )
+        rule_ids: list[int] = []
+        for key in keys:
+            rule_id = self.db.create_parental_rule(
+                device_key=key,
+                name=clean_name,
+                days=clean_days,
+                start_minute=start,
+                end_minute=end,
+                enabled=enabled,
+                created_at=moment,
+            )
+            rule_ids.append(rule_id)
+            self.db.add_parental_event(
+                event_type="created",
+                rule_id=rule_id,
+                device_key=key,
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=f"Regla '{clean_name}' creada.",
+                created_at=moment,
+            )
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        rules = []
+        for rule_id in rule_ids:
+            rule = self._serialize_parental_rule(
+                self.db.get_parental_rule(rule_id), moment
+            )
+            rule["sync_error"] = sync_error
+            rules.append(rule)
+        return rules
+
     def create_parental_rule(
         self,
         actor: ActorContext,
@@ -1521,43 +2506,16 @@ class AutomationService:
         enabled: bool = True,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        moment = ensure_utc(now or self.now_utc())
-        clean_name, clean_days, start, end = self._validate_parental_payload(
-            device_key=device_key,
+        return self.create_parental_rules(
+            actor,
+            device_keys=[device_key],
             name=name,
             days=days,
             start_minute=start_minute,
             end_minute=end_minute,
-            devices=self.config.devices,
-        )
-        rule_id = self.db.create_parental_rule(
-            device_key=device_key,
-            name=clean_name,
-            days=clean_days,
-            start_minute=start,
-            end_minute=end,
             enabled=enabled,
-            created_at=moment,
-        )
-        self.db.add_parental_event(
-            event_type="created",
-            rule_id=rule_id,
-            device_key=device_key,
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            message=f"Regla '{clean_name}' creada.",
-            created_at=moment,
-        )
-        self._reset_parental_reconcile()
-        sync_error = self._apply_parental_safely(moment)
-        rule = self._serialize_parental_rule(
-            self.db.get_parental_rule(rule_id), moment
-        )
-        rule["sync_error"] = sync_error
-        return rule
+            now=now,
+        )[0]
 
     def update_parental_rule(
         self,
@@ -1911,8 +2869,30 @@ class AutomationService:
             except json.JSONDecodeError:
                 last_error = {"message": last_error_raw}
 
-        active = self.db.get_active_block()
-        suppression = self.db.get_active_suppression(moment)
+        active_blocks = [
+            self.serialize_block(block, moment)
+            for block in self.db.get_active_blocks()
+        ]
+        active = active_blocks[-1] if active_blocks else None
+        suppressions = [
+            {
+                **suppression,
+                "device_name": (
+                    "Todos los dispositivos"
+                    if suppression.get("device_key") is None
+                    else self.config.devices[suppression["device_key"]].name
+                    if suppression.get("device_key") in self.config.devices
+                    else suppression["device_key"]
+                ),
+                "suppress_until_local": self.format_local(
+                    suppression["suppress_until"]
+                ),
+                "created_at_local": self.format_local(suppression.get("created_at")),
+            }
+            for suppression in self.db.get_active_suppressions(moment)
+        ]
+        suppression = suppressions[0] if suppressions else None
+        blocked_macs = {normalize_mac(block["mac"]) for block in active_blocks}
 
         previous_devices = (last_check or {}).get("devices", {})
         devices = {}
@@ -1925,6 +2905,7 @@ class AutomationService:
                 "connected": previous.get("connected"),
                 "ip": previous.get("ip"),
                 "band": previous.get("band"),
+                "blocked": device.mac_normalized in blocked_macs,
             }
 
         return {
@@ -1933,16 +2914,10 @@ class AutomationService:
             "last_check": last_check,
             "last_error": last_error,
             "devices": devices,
-            "active_block": self.serialize_block(active, moment) if active else None,
-            "suppression": (
-                {
-                    **suppression,
-                    "suppress_until_local": self.format_local(suppression["suppress_until"]),
-                    "created_at_local": self.format_local(suppression.get("created_at")),
-                }
-                if suppression
-                else None
-            ),
+            "active_block": active,
+            "active_blocks": active_blocks,
+            "suppression": suppression,
+            "suppressions": suppressions,
             "automation": {
                 "enabled": self.config.automation_enabled,
                 "dry_run": self.config.automation_dry_run,
@@ -1951,6 +2926,7 @@ class AutomationService:
                 "target_device": self.config.target_device,
                 "target_name": self.config.target.name,
                 "target_mac": self.config.target.mac_normalized,
+                "monitored_devices": list(self.config.monitored_devices),
                 "timezone": self.config.timezone_name,
             },
         }

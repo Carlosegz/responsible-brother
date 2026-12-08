@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE TABLE IF NOT EXISTS suppressions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_key TEXT,
     suppression_date TEXT NOT NULL,
     suppress_until TEXT NOT NULL,
     reason TEXT,
@@ -61,6 +62,21 @@ CREATE TABLE IF NOT EXISTS suppressions (
 );
 
 CREATE TABLE IF NOT EXISTS state (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    device_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    mac TEXT NOT NULL UNIQUE,
+    source TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT,
     updated_at TEXT NOT NULL
@@ -210,6 +226,25 @@ class Database:
             }
             if "router_state" not in columns:
                 connection.execute("ALTER TABLE blocks ADD COLUMN router_state TEXT")
+
+            # Supresión por dispositivo. Las filas antiguas quedan con
+            # device_key NULL y se interpretan como una pausa global.
+            suppression_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(suppressions)"
+                ).fetchall()
+            }
+            if "device_key" not in suppression_columns:
+                connection.execute(
+                    "ALTER TABLE suppressions ADD COLUMN device_key TEXT"
+                )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_suppressions_device_until
+                ON suppressions (device_key, suppress_until)
+                """
+            )
 
             # Las sesiones parentales son historial: no deben desaparecer al
             # borrar una regla. Versiones anteriores tenían ON DELETE CASCADE.
@@ -466,6 +501,159 @@ class Database:
             return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
+    # Dispositivos registrados
+    # ------------------------------------------------------------------
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM devices ORDER BY rowid ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_device(self, device_key: str) -> Optional[dict[str, Any]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM devices WHERE device_key = ?", (device_key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_device_by_mac(self, mac: str) -> Optional[dict[str, Any]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM devices WHERE mac = ?", (mac,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_device(
+        self,
+        *,
+        device_key: str,
+        name: str,
+        mac: str,
+        source: str | None = None,
+        created_at: datetime | None = None,
+        updated_at: datetime | None = None,
+    ) -> None:
+        moment = to_iso(created_at or utc_now())
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO devices (
+                    device_key, name, mac, source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_key,
+                    name,
+                    mac,
+                    source,
+                    moment,
+                    to_iso(updated_at or created_at or utc_now()),
+                ),
+            )
+
+    def seed_device(
+        self,
+        *,
+        device_key: str,
+        name: str,
+        mac: str,
+        source: str | None = None,
+        created_at: datetime | None = None,
+    ) -> bool:
+        """Inserta el dispositivo solo si no existe (migración inicial)."""
+        moment = to_iso(created_at or utc_now())
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO devices (
+                    device_key, name, mac, source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_key) DO NOTHING
+                """,
+                (device_key, name, mac, source, moment, moment),
+            )
+            return cursor.rowcount > 0
+
+    def update_device_name(
+        self,
+        device_key: str,
+        *,
+        name: str,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE devices
+                SET name = ?, updated_at = ?
+                WHERE device_key = ?
+                """,
+                (name, to_iso(updated_at or utc_now()), device_key),
+            )
+            return cursor.rowcount > 0
+
+    def update_device(
+        self,
+        device_key: str,
+        *,
+        name: str,
+        mac: str,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE devices
+                SET name = ?, mac = ?, updated_at = ?
+                WHERE device_key = ?
+                """,
+                (name, mac, to_iso(updated_at or utc_now()), device_key),
+            )
+            return cursor.rowcount > 0
+
+    def delete_device(self, device_key: str) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM devices WHERE device_key = ?", (device_key,)
+            )
+            return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Configuración interactiva (overlay sobre config.yaml)
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row else default
+
+    def get_settings(self) -> dict[str, str]:
+        with self._connection() as connection:
+            rows = connection.execute("SELECT key, value FROM settings").fetchall()
+            return {row["key"]: row["value"] for row in rows}
+
+    def set_settings(self, values: dict[str, str]) -> None:
+        moment = to_iso(utc_now())
+        with self._connection() as connection:
+            for key, value in values.items():
+                connection.execute(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, moment),
+                )
+
+    def clear_settings(self) -> None:
+        with self._connection() as connection:
+            connection.execute("DELETE FROM settings")
+
+    # ------------------------------------------------------------------
     # Supresión temporal (minutos o resto del día)
     # ------------------------------------------------------------------
     def create_suppression(
@@ -479,18 +667,20 @@ class Database:
         actor_mac: str | None,
         user_agent: str | None,
         source: str,
+        device_key: str | None = None,
         created_at: datetime | None = None,
     ) -> int:
         with self._connection() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO suppressions (
-                    suppression_date, suppress_until, reason,
+                    device_key, suppression_date, suppress_until, reason,
                     actor_name, actor_ip, actor_mac, user_agent,
                     source, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    device_key,
                     suppression_date,
                     to_iso(suppress_until),
                     reason,
@@ -504,19 +694,68 @@ class Database:
             )
             return int(cursor.lastrowid)
 
-    def get_active_suppression(self, now: datetime | None = None) -> Optional[dict[str, Any]]:
+    def get_active_suppression(
+        self,
+        now: datetime | None = None,
+        device_key: str | None = None,
+    ) -> Optional[dict[str, Any]]:
         moment = to_iso(now or utc_now())
         with self._connection() as connection:
-            row = connection.execute(
+            if device_key is None:
+                row = connection.execute(
+                    """
+                    SELECT * FROM suppressions
+                    WHERE suppress_until > ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (moment,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT * FROM suppressions
+                    WHERE suppress_until > ?
+                      AND (device_key IS NULL OR device_key = ?)
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (moment, device_key),
+                ).fetchone()
+            return dict(row) if row else None
+
+    def delete_device_suppressions(self, device_key: str) -> int:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM suppressions WHERE device_key = ?", (device_key,)
+            )
+            return cursor.rowcount
+
+    def get_active_suppressions(
+        self, now: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Devuelve la supresión vigente más reciente de cada dispositivo.
+
+        Las filas antiguas con device_key NULL se exponen como una sola
+        supresión global.
+        """
+        moment = to_iso(now or utc_now())
+        with self._connection() as connection:
+            rows = connection.execute(
                 """
                 SELECT * FROM suppressions
                 WHERE suppress_until > ?
                 ORDER BY id DESC
-                LIMIT 1
                 """,
                 (moment,),
-            ).fetchone()
-            return dict(row) if row else None
+            ).fetchall()
+        latest: dict[str | None, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(row)
+            key = item.get("device_key")
+            if key not in latest:
+                latest[key] = item
+        return list(latest.values())
 
     # ------------------------------------------------------------------
     # MAC vigente por dispositivo e historial de cambios
@@ -534,6 +773,13 @@ class Database:
                 "SELECT * FROM device_macs ORDER BY device_key ASC"
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def delete_device_mac(self, device_key: str) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM device_macs WHERE device_key = ?", (device_key,)
+            )
+            return cursor.rowcount > 0
 
     def record_mac_change(
         self,

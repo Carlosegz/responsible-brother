@@ -187,6 +187,11 @@ coordinador calcula la unión de:
 Cuando ya no queda ninguna MAC gestionada, restaura el modo previo del router.
 La app no crea reglas en el Control Parental del router.
 
+Si la hora de un desbloqueo programado coincide con una regla parental activa,
+la MAC permanece en Deny y la auditoría registra un evento **Desbloqueo denegado**
+con el nombre de la regla y su horario, para explicar por qué el dispositivo
+continúa bloqueado.
+
 > El PC debe quedar encendido. Si se apaga mientras una regla parental está
 > activa, el router mantiene la MAC en Deny hasta que la app vuelva a arrancar y
 > reconcilie el estado.
@@ -348,7 +353,7 @@ Cubren:
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **57/57 pruebas OK**.
+Actualmente son **58/58 pruebas OK**.
 
 Pruebas reales realizadas:
 

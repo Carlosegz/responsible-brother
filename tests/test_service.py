@@ -527,6 +527,74 @@ class AutomationServiceTests(unittest.TestCase):
         self.assertEqual(len(sessions), 2)
         self.assertTrue(all(s["device_key"] == "tablet" for s in sessions))
 
+    def test_scheduled_unblock_reports_parental_overlap(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rule = self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        block = self.service.manual_block(
+            actor,
+            duration_minutes=60,
+            device_keys=["tablet"],
+            now=self.t0,
+        )
+        block_id = block["block_id"]
+        expired = self.service.process_expirations(
+            now=self.t0 + timedelta(minutes=61)
+        )
+
+        self.assertEqual(len(expired), 1)
+        self.assertTrue(expired[0]["unblocked"])
+        self.assertTrue(expired[0]["still_blocked_by_parental"])
+        self.assertEqual(expired[0]["parental_rule_names"], ["Tarde"])
+        self.assertIsNotNone(self.db.get_block(block_id)["ended_at"])
+        self.assertNotIn(
+            block_id,
+            [int(item["id"]) for item in self.db.get_active_blocks()],
+        )
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+
+        events = self.db.recent_events()
+        self.assertEqual(events[0]["event_type"], "unblock_denied")
+        self.assertEqual(events[0]["block_id"], block_id)
+        self.assertEqual(events[0]["trigger"], "parental_rule")
+        self.assertIn("Desbloqueo denegado", events[0]["message"])
+        self.assertIn("'Tarde'", events[0]["message"])
+        self.assertIn("Deny", events[0]["message"])
+        self.assertEqual(events[1]["event_type"], "unblock")
+
+        second = self.service.manual_block(
+            actor,
+            duration_minutes=1,
+            device_keys=["tablet"],
+            now=self.t0 + timedelta(minutes=62),
+        )
+        cycle = self.service.check_cycle(now=self.t0 + timedelta(minutes=63))
+        self.assertEqual(cycle["action"], "just_unblocked")
+        self.assertIn("Desbloqueo denegado", cycle["message"])
+        self.assertIn("Tablet", cycle["message"])
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        self.assertIsNotNone(self.db.get_block(second["block_id"])["ended_at"])
+
+        self.service.set_parental_rule_enabled(
+            actor,
+            rule["id"],
+            False,
+            now=self.t0 + timedelta(minutes=64),
+        )
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+
     def test_parental_overnight_rule_and_coexistence_with_block(self):
         actor = ActorContext(name="Marta", source="dashboard")
         # Domingo 00:30 local; la regla empezó el sábado 23:00.

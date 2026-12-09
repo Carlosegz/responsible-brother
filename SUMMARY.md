@@ -51,7 +51,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
   - cambios de MAC, promedio de días y gráfico mensual;
   - minutos bloqueados por día y dispositivo;
   - auditoría de bloqueos, ediciones, cambios de MAC y reglas parentales.
-- Pruebas unitarias y de API: **57/57 OK**.
+- Pruebas unitarias y de API: **58/58 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -136,7 +136,9 @@ reconciliaciones para evitar carreras entre scheduler y dashboard.
 - abre/cierra sesiones para estadísticas;
 - reconcilia la lista Deny;
 - repara el router cada 5 minutos si hay reglas activas;
-- reacciona a “omitir hoy” también en la cola después de medianoche.
+- reacciona a “omitir hoy” también en la cola después de medianoche;
+- registra **Desbloqueo denegado** cuando un desbloqueo programado vence pero
+  una regla parental sigue activa, indicando la regla y su horario.
 
 La app no usa las reglas parentales del router. Si el PC se apaga con una regla
 activa, el router mantiene la MAC en Deny hasta que la app vuelva a arrancar.
@@ -197,7 +199,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 57/57 OK |
+| `python -m unittest discover -s tests -v` | 58/58 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Lectura de MAC Authentication con sesión reemplazada | OK, reautentica solo |

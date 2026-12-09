@@ -18,6 +18,7 @@ const state = {
 const EVENT_LABELS = {
   block: "Bloqueo",
   unblock: "Desbloqueo",
+  unblock_denied: "Desbloqueo denegado",
   manual_skip: "Excepción manual",
   block_edit: "Cambio de bloqueo",
   mac_change: "Cambio de MAC",
@@ -30,6 +31,7 @@ const EVENT_LABELS = {
 const EVENT_BADGES = {
   block: "badge--danger",
   unblock: "badge--success",
+  unblock_denied: "badge--warning",
   manual_skip: "badge--warning",
   block_edit: "badge--info",
   mac_change: "badge--info",
@@ -83,6 +85,7 @@ const TRIGGER_LABELS = {
   manual: "Manual",
   auto_expiry: "Expiración programada",
   edited_now: "Terminado manualmente",
+  parental_rule: "Regla parental",
   db_error: "Error de base de datos",
   rule_updated: "Regla actualizada",
   rule_deleted: "Regla eliminada",

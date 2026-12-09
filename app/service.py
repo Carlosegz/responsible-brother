@@ -950,6 +950,37 @@ class AutomationService:
                 desired.add(self.device_mac(device_key))
         return desired
 
+    def _active_parental_rules_by_mac(
+        self, moment: datetime
+    ) -> dict[str, list[dict[str, Any]]]:
+        by_mac: dict[str, list[dict[str, Any]]] = {}
+        for rule in self._active_parental_rules(moment):
+            device = self.config.devices.get(rule["device_key"])
+            if device is None:
+                continue
+            by_mac.setdefault(device.mac_normalized, []).append(rule)
+        return by_mac
+
+    def _parental_unblock_denied_message(
+        self, rules: Iterable[dict[str, Any]]
+    ) -> str:
+        items = list(rules)
+        names = ", ".join(f"'{rule['name']}'" for rule in items)
+        if len(items) == 1:
+            subject = f"la regla parental {names} sigue activa"
+        else:
+            subject = f"las reglas parentales {names} siguen activas"
+        windows = ", ".join(
+            f"{self._format_minute(int(rule['start_minute']))}–"
+            f"{self._format_minute(int(rule['end_minute']))}"
+            for rule in items
+        )
+        return (
+            "Desbloqueo denegado: el bloqueo programado terminó, pero "
+            f"{subject} ({windows}). La MAC permanece en la lista Deny y "
+            "el dispositivo continúa bloqueado."
+        )
+
     def _active_block_macs(
         self, moment: datetime, exclude_block_ids: Iterable[int] = ()
     ) -> set[str]:
@@ -1085,16 +1116,24 @@ class AutomationService:
         if not expired_blocks:
             return []
 
+        parental_by_mac = self._active_parental_rules_by_mac(moment)
+
         if dry_run:
-            return [
-                {
-                    "block_id": block["id"],
-                    "mac": block["mac"],
-                    "would_unblock": True,
-                    "planned_end_at": block["planned_end_at"],
-                }
-                for block in expired_blocks
-            ]
+            preview = []
+            for block in expired_blocks:
+                rules = parental_by_mac.get(normalize_mac(block["mac"]), [])
+                preview.append(
+                    {
+                        "block_id": block["id"],
+                        "mac": block["mac"],
+                        "device_name": block.get("device_name"),
+                        "would_unblock": True,
+                        "still_blocked_by_parental": bool(rules),
+                        "parental_rule_names": [rule["name"] for rule in rules],
+                        "planned_end_at": block["planned_end_at"],
+                    }
+                )
+            return preview
 
         expired_ids = {int(block["id"]) for block in expired_blocks}
         try:
@@ -1110,16 +1149,20 @@ class AutomationService:
             )
             raise
 
+        results: list[dict[str, Any]] = []
         for block in expired_blocks:
+            block_id = int(block["id"])
+            block_mac = normalize_mac(block["mac"])
+            parental_rules = parental_by_mac.get(block_mac, [])
             self.db.end_block(
-                int(block["id"]),
+                block_id,
                 ended_at=moment,
                 reason="auto_expiry",
                 details="Bloqueo finalizado en su hora programada.",
             )
             self.db.add_event(
                 event_type="unblock",
-                block_id=int(block["id"]),
+                block_id=block_id,
                 mac=block["mac"],
                 device_name=block.get("device_name"),
                 trigger="auto_expiry",
@@ -1127,6 +1170,36 @@ class AutomationService:
                 source="scheduler",
                 message="Bloqueo finalizado al cumplirse su hora de desbloqueo.",
                 created_at=moment,
+            )
+            if parental_rules:
+                self.db.add_event(
+                    event_type="unblock_denied",
+                    block_id=block_id,
+                    mac=block["mac"],
+                    device_name=block.get("device_name"),
+                    trigger="parental_rule",
+                    actor_name="sistema",
+                    source="scheduler",
+                    message=self._parental_unblock_denied_message(parental_rules),
+                    created_at=moment,
+                )
+                LOGGER.info(
+                    "Desbloqueo denegado para %s: regla(s) parental(es) %s.",
+                    block.get("device_name") or block_mac,
+                    ", ".join(rule["name"] for rule in parental_rules),
+                )
+            results.append(
+                {
+                    "block_id": block_id,
+                    "mac": block["mac"],
+                    "device_name": block.get("device_name"),
+                    "unblocked": True,
+                    "still_blocked_by_parental": bool(parental_rules),
+                    "parental_rule_names": [
+                        rule["name"] for rule in parental_rules
+                    ],
+                    "at": to_iso(moment),
+                }
             )
 
         self.db.set_state(
@@ -1148,15 +1221,7 @@ class AutomationService:
         LOGGER.info(
             "Bloqueos expirados: %s.", ", ".join(str(b["id"]) for b in expired_blocks)
         )
-        return [
-            {
-                "block_id": int(block["id"]),
-                "mac": block["mac"],
-                "unblocked": True,
-                "at": to_iso(moment),
-            }
-            for block in expired_blocks
-        ]
+        return results
 
     # ------------------------------------------------------------------
     # Reglas parentales propias
@@ -1314,6 +1379,7 @@ class AutomationService:
         )
 
         just_unblocked = False
+        expired: list[dict[str, Any]] = []
         try:
             expired = self.process_expirations(moment, dry_run=use_dry_run)
             just_unblocked = bool(expired) and not use_dry_run
@@ -1358,17 +1424,37 @@ class AutomationService:
             return result.to_dict()
 
         devices, both_connected = self._build_device_states(clients)
+        denied_expirations = [
+            item for item in expired if item.get("still_blocked_by_parental")
+        ]
 
         if just_unblocked:
+            if denied_expirations:
+                names = ", ".join(
+                    str(item.get("device_name") or item["mac"])
+                    for item in denied_expirations
+                )
+                verb = (
+                    "sigue bloqueado"
+                    if len(denied_expirations) == 1
+                    else "siguen bloqueados"
+                )
+                message = (
+                    f"El bloqueo programado terminó, pero {names} {verb} por "
+                    "reglas parentales. Se registró 'Desbloqueo denegado'. "
+                    "No se vuelve a bloquear en este mismo ciclo."
+                )
+            else:
+                message = (
+                    "Se levantó el bloqueo programado. "
+                    "No se vuelve a bloquear en este mismo ciclo."
+                )
             result = CheckResult(
                 checked_at=moment,
                 both_connected=both_connected,
                 devices=devices,
                 action="just_unblocked",
-                message=(
-                    "Se levantó el bloqueo programado. "
-                    "No se vuelve a bloquear en este mismo ciclo."
-                ),
+                message=message,
             )
             self._set_last_check(result)
             return result.to_dict()

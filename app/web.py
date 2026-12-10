@@ -126,7 +126,12 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
 
     @app.before_request
     def require_auth() -> Any:
-        if request.endpoint in {"login", "static", "healthz"}:
+        if request.endpoint in {
+            "login",
+            "static",
+            "healthz",
+            "api_public_status",
+        }:
             return None
         if not config.dashboard_pin:
             return None
@@ -163,6 +168,16 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
     @app.route("/healthz")
     def healthz() -> Any:
         return jsonify({"ok": True})
+
+    @app.route("/api/public-status")
+    def api_public_status() -> Any:
+        """Estado visible sin PIN: bloqueos actuales y agenda del día."""
+        return jsonify(
+            {
+                "ok": True,
+                "schedule": service.get_public_schedule(service.now_utc()),
+            }
+        )
 
     @app.route("/")
     def dashboard() -> Any:
@@ -204,11 +219,13 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
         counts = database.counts_summary()
         parental = service.get_parental_status(now)
         mac_management = service.get_mac_management(None, now)
+        schedule = service.get_schedule(now)
 
         return jsonify(
             {
                 "ok": True,
                 "status": status,
+                "schedule": schedule,
                 "charts": {
                     "daily": daily,
                     "reasons": reasons,

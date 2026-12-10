@@ -13,6 +13,8 @@ Plataforma local de gestión de pantallas para el router MitraStar:
 - detectar manualmente la nueva MAC de cualquier dispositivo;
 - configurar automatización, tiempos, objetivo, monitoreados, zona horaria,
   SSID y conexión al router desde la web y aplicar los cambios en caliente;
+- consultar sin PIN los dispositivos bloqueados y la agenda de bloqueos y
+  desbloqueos del día;
 - auditar todo en SQLite y mostrarlo en un dashboard.
 
 ## Resultado
@@ -51,7 +53,14 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
   - cambios de MAC, promedio de días y gráfico mensual;
   - minutos bloqueados por día y dispositivo;
   - auditoría de bloqueos, ediciones, cambios de MAC y reglas parentales.
-- Pruebas unitarias y de API: **58/58 OK**.
+- Estado y agenda de bloqueos:
+  - tarjeta de dispositivos bloqueados por bloqueo manual/automático o regla
+    parental, con su próxima hora de desbloqueo;
+  - agenda de los bloqueos y desbloqueos que ocurrirán hoy, sin anunciar
+    desbloqueos que otra regla impediría;
+  - misma información visible en la pantalla de acceso sin PIN, sin MAC ni IDs
+    internos.
+- Pruebas unitarias y de API: **64/64 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -180,8 +189,10 @@ se reasignan al dispositivo usando la MAC nueva.
 
 Cinco pestañas:
 
-- **Resumen**: estado, bloqueos activos, tiempo restante, acciones de
-  bloqueo/desbloqueo múltiple, edición/programación, gráficos y auditoría.
+- **Resumen**: estado, bloqueos activos, dispositivos bloqueados ahora con su
+  próximo desbloqueo, agenda de bloqueos/desbloqueos de hoy, tiempo restante,
+  acciones de bloqueo/desbloqueo múltiple, edición/programación, gráficos y
+  auditoría.
 - **Dispositivos**: tabla, alta manual, descubrimiento desde el router,
   selección múltiple, edición, borrado protegido y accesos a MAC/reglas.
 - **Control parental**: reglas para varios dispositivos, estado, omitir hoy,
@@ -199,7 +210,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 58/58 OK |
+| `python -m unittest discover -s tests -v` | 64/64 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Lectura de MAC Authentication con sesión reemplazada | OK, reautentica solo |
@@ -213,6 +224,7 @@ PIN inicial: `795522` (configurable en `.env`).
 | Edición de bloqueo por minutos/fecha/ahora | OK |
 | APIs `/api/block/<id>/edit`, `/api/parental/*`, `/api/devices/*`, `/api/settings` | OK |
 | UI: pestañas, slider, omitir hoy, candidatos y edición | OK, sin errores JS |
+| UI: pantalla PIN pública, dispositivos bloqueados y agenda | OK, sin errores JS |
 
 No se aplicaron reglas parentales reales sobre la tablet para no interrumpir su
 uso; esa parte se validó con router falso y pruebas de servicio/API.

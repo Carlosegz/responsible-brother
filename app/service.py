@@ -2978,7 +2978,9 @@ class AutomationService:
             for suppression in self.db.get_active_suppressions(moment)
         ]
         suppression = suppressions[0] if suppressions else None
-        blocked_macs = {normalize_mac(block["mac"]) for block in active_blocks}
+        blocked_macs = {
+            normalize_mac(block["mac"]) for block in active_blocks
+        } | self._parental_desired_macs(moment)
 
         previous_devices = (last_check or {}).get("devices", {})
         devices = {}
@@ -3015,4 +3017,417 @@ class AutomationService:
                 "monitored_devices": list(self.config.monitored_devices),
                 "timezone": self.config.timezone_name,
             },
+        }
+
+    # ------------------------------------------------------------------
+    # Estado de bloqueos y agenda del día
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _block_source_label(block: dict[str, Any]) -> str:
+        trigger = block.get("trigger")
+        if trigger == "auto":
+            return "Bloqueo automático"
+        if trigger == "manual":
+            return "Bloqueo manual"
+        return "Bloqueo"
+
+    def _rule_window(
+        self, rule: dict[str, Any], occurrence: date
+    ) -> tuple[datetime, datetime]:
+        """Inicio y fin UTC de la ocurrencia de una regla parental."""
+        start_minute = int(rule["start_minute"])
+        end_minute = int(rule["end_minute"])
+        start_local = datetime.combine(
+            occurrence,
+            time(start_minute // 60, start_minute % 60),
+            tzinfo=self.config.timezone,
+        )
+        if end_minute >= 1440 or end_minute <= start_minute:
+            end_day = occurrence + timedelta(days=1)
+            normalized_end = end_minute - 1440 if end_minute >= 1440 else end_minute
+        else:
+            end_day = occurrence
+            normalized_end = end_minute
+        end_local = datetime.combine(
+            end_day,
+            time(normalized_end // 60, normalized_end % 60),
+            tzinfo=self.config.timezone,
+        )
+        return (
+            start_local.astimezone(timezone.utc),
+            end_local.astimezone(timezone.utc),
+        )
+
+    def _local_time_label(self, moment: datetime, day_end: datetime) -> str:
+        if moment == day_end:
+            return "24:00"
+        return moment.astimezone(self.config.timezone).strftime("%H:%M")
+
+    def get_schedule(self, now: datetime | None = None) -> dict[str, Any]:
+        """Devuelve los dispositivos bloqueados y la agenda del día local.
+
+        La agenda solo incluye cambios reales de estado: si un bloqueo termina
+        pero una regla parental mantiene el equipo bloqueado, no se anuncia un
+        desbloqueo que no ocurrirá.
+        """
+        moment = ensure_utc(now or self.now_utc())
+        local_now = moment.astimezone(self.config.timezone)
+        today = local_now.date()
+        today_end = datetime.combine(
+            today + timedelta(days=1),
+            time.min,
+            tzinfo=self.config.timezone,
+        ).astimezone(timezone.utc)
+
+        active_blocks = self.db.get_active_blocks()
+        all_rules = self.db.list_parental_rules()
+        active_rules = self._active_parental_rules(moment)
+
+        blocks_by_mac: dict[str, list[dict[str, Any]]] = {}
+        for block in active_blocks:
+            blocks_by_mac.setdefault(normalize_mac(block["mac"]), []).append(block)
+        rules_by_mac: dict[str, list[dict[str, Any]]] = {}
+        for rule in active_rules:
+            device = self.config.devices.get(rule["device_key"])
+            if device is not None:
+                rules_by_mac.setdefault(device.mac_normalized, []).append(rule)
+
+        # Intervalos de bloqueo para calcular transiciones reales. Los bloqueos
+        # activos empiezan "ahora" para la agenda aunque su inicio sea anterior.
+        intervals_by_mac: dict[str, list[dict[str, Any]]] = {}
+
+        def add_interval(
+            mac: str,
+            *,
+            kind: str,
+            start: datetime,
+            end: datetime,
+            start_label: str | None,
+            end_label: str,
+            detail: str = "",
+            block_id: int | None = None,
+            rule_id: int | None = None,
+        ) -> None:
+            if end <= moment:
+                return
+            intervals_by_mac.setdefault(mac, []).append(
+                {
+                    "kind": kind,
+                    "start": start,
+                    "end": end,
+                    "start_label": start_label,
+                    "end_label": end_label,
+                    "detail": detail,
+                    "block_id": block_id,
+                    "rule_id": rule_id,
+                }
+            )
+
+        for block in active_blocks:
+            end = from_iso(block["planned_end_at"])
+            if end <= moment:
+                continue
+            label = self._block_source_label(block)
+            add_interval(
+                normalize_mac(block["mac"]),
+                kind="block",
+                start=moment,
+                end=end,
+                start_label=None,
+                end_label=f"Fin de {label.lower()}",
+                block_id=int(block["id"]),
+            )
+
+        for rule in active_rules:
+            device = self.config.devices.get(rule["device_key"])
+            if device is None:
+                continue
+            occurrence = self._rule_occurrence_date(rule, moment)
+            if occurrence is None:
+                continue
+            start, end = self._rule_window(rule, occurrence)
+            window = (
+                f"{self._format_minute(int(rule['start_minute']))}–"
+                f"{self._format_minute(int(rule['end_minute']))}"
+            )
+            add_interval(
+                device.mac_normalized,
+                kind="parental",
+                start=start,
+                end=end,
+                start_label="Inicio de regla parental",
+                end_label="Fin de regla parental",
+                detail=f"'{rule['name']}' · {window}",
+                rule_id=int(rule["id"]),
+            )
+
+        # Reglas que todavía empezarán hoy; su fin puede caer hoy o pasada la
+        # medianoche. Solo se agenda el fin si ocurre dentro del día local.
+        for rule in all_rules:
+            device = self.config.devices.get(rule["device_key"])
+            if device is None:
+                continue
+            next_start = self._rule_next_start(rule, moment)
+            if next_start is None or not (moment < next_start <= today_end):
+                continue
+            occurrence = next_start.astimezone(self.config.timezone).date()
+            _, end = self._rule_window(rule, occurrence)
+            window = (
+                f"{self._format_minute(int(rule['start_minute']))}–"
+                f"{self._format_minute(int(rule['end_minute']))}"
+            )
+            add_interval(
+                device.mac_normalized,
+                kind="parental",
+                start=next_start,
+                end=end,
+                start_label="Inicio de regla parental",
+                end_label="Fin de regla parental",
+                detail=f"'{rule['name']}' · {window}",
+                rule_id=int(rule["id"]),
+            )
+
+        blocked_devices: list[dict[str, Any]] = []
+        upcoming_events: list[dict[str, Any]] = []
+        for key, device in self.config.devices.items():
+            device_blocks = blocks_by_mac.get(device.mac_normalized, [])
+            device_rules = rules_by_mac.get(device.mac_normalized, [])
+            intervals = intervals_by_mac.get(device.mac_normalized, [])
+            if not device_blocks and not device_rules and not intervals:
+                continue
+
+            sources: list[dict[str, Any]] = []
+            ends: list[datetime] = []
+            for block in device_blocks:
+                end = from_iso(block["planned_end_at"])
+                ends.append(end)
+                label = self._block_source_label(block)
+                sources.append(
+                    {
+                        "kind": "block",
+                        "label": label,
+                        "block_id": int(block["id"]),
+                        "trigger": block.get("trigger"),
+                        "started_at_local": self.format_local(block.get("started_at")),
+                        "ends_at_local": self.format_local(end),
+                        "time_local": self._local_time_label(end, today_end),
+                        "remaining_seconds": max(
+                            0, int((end - moment).total_seconds())
+                        ),
+                        "pending": end <= moment,
+                    }
+                )
+
+            for rule in device_rules:
+                occurrence = self._rule_occurrence_date(rule, moment)
+                if occurrence is None:
+                    continue
+                start, end = self._rule_window(rule, occurrence)
+                ends.append(end)
+                window = (
+                    f"{self._format_minute(int(rule['start_minute']))}–"
+                    f"{self._format_minute(int(rule['end_minute']))}"
+                )
+                sources.append(
+                    {
+                        "kind": "parental",
+                        "label": f"Regla parental '{rule['name']}'",
+                        "rule_id": int(rule["id"]),
+                        "rule_name": rule["name"],
+                        "window": window,
+                        "starts_at_local": self.format_local(start),
+                        "ends_at_local": self.format_local(end),
+                        "time_local": self._local_time_label(end, today_end),
+                        "remaining_seconds": max(
+                            0, int((end - moment).total_seconds())
+                        ),
+                        "pending": False,
+                    }
+                )
+
+            if ends:
+                max_end = max(ends)
+                pending_unblock = max_end <= moment
+                blocked_devices.append(
+                    {
+                        "device_key": key,
+                        "device_name": device.name,
+                        "mac": device.mac_normalized,
+                        "sources": sources,
+                        "block_ids": [
+                            int(block["id"]) for block in device_blocks
+                        ],
+                        "parental_rule_ids": [
+                            int(rule["id"]) for rule in device_rules
+                        ],
+                        "parental_rule_names": [
+                            rule["name"] for rule in device_rules
+                        ],
+                        "has_manual_block": bool(device_blocks),
+                        "next_unblock_local": (
+                            self.format_local(max_end)
+                            if not pending_unblock
+                            else None
+                        ),
+                        "next_unblock_time_local": (
+                            self._local_time_label(max_end, today_end)
+                            if not pending_unblock
+                            else None
+                        ),
+                        "next_unblock_today": bool(
+                            not pending_unblock and max_end <= today_end
+                        ),
+                        "next_unblock_seconds": (
+                            max(0, int((max_end - moment).total_seconds()))
+                            if not pending_unblock
+                            else 0
+                        ),
+                        "pending_unblock": pending_unblock,
+                    }
+                )
+
+            if not intervals:
+                continue
+            state = any(
+                interval["start"] <= moment < interval["end"]
+                for interval in intervals
+            )
+            transition_times = sorted(
+                {
+                    at
+                    for interval in intervals
+                    for at in (interval["start"], interval["end"])
+                    if moment < at <= today_end
+                }
+            )
+            for at in transition_times:
+                after = any(
+                    interval["start"] <= at < interval["end"]
+                    for interval in intervals
+                )
+                if after == state:
+                    continue
+                causes = [
+                    interval
+                    for interval in intervals
+                    if (
+                        interval["start"] == at
+                        if after
+                        else interval["end"] == at
+                    )
+                ]
+                labels: list[str] = []
+                details: list[str] = []
+                for cause in causes:
+                    label = (
+                        cause["start_label"] if after else cause["end_label"]
+                    )
+                    if label and label not in labels:
+                        labels.append(label)
+                    detail = cause.get("detail") or ""
+                    if detail and detail not in details:
+                        details.append(detail)
+                upcoming_events.append(
+                    {
+                        "kind": "block" if after else "unblock",
+                        "at": to_iso(at),
+                        "at_local": self.format_local(at),
+                        "time_local": self._local_time_label(at, today_end),
+                        "seconds_until": max(
+                            0, int((at - moment).total_seconds())
+                        ),
+                        "device_key": key,
+                        "device_name": device.name,
+                        "mac": device.mac_normalized,
+                        "source_label": (
+                            " · ".join(labels)
+                            or ("Inicio de bloqueo" if after else "Desbloqueo")
+                        ),
+                        "detail": " · ".join(details),
+                    }
+                )
+                state = after
+
+        blocked_devices.sort(
+            key=lambda item: (
+                0 if item["pending_unblock"] else 1,
+                item["next_unblock_seconds"],
+                item["device_name"].lower(),
+            )
+        )
+        upcoming_events.sort(
+            key=lambda value: (
+                from_iso(value["at"]),
+                0 if value["kind"] == "block" else 1,
+                value["device_name"].lower(),
+            )
+        )
+
+        return {
+            "now": to_iso(moment),
+            "now_local": self.format_local(moment),
+            "timezone": self.config.timezone_name,
+            "blocked_count": len(blocked_devices),
+            "blocked_devices": blocked_devices,
+            "upcoming_count": len(upcoming_events),
+            "upcoming": upcoming_events,
+            "next_event": upcoming_events[0] if upcoming_events else None,
+            "today_blocks": sum(
+                1 for item in upcoming_events if item["kind"] == "block"
+            ),
+            "today_unblocks": sum(
+                1 for item in upcoming_events if item["kind"] == "unblock"
+            ),
+            "automation": {
+                "enabled": self.config.automation_enabled,
+                "dry_run": self.config.automation_dry_run,
+            },
+        }
+
+    def get_public_schedule(self, now: datetime | None = None) -> dict[str, Any]:
+        """Versión sin MAC ni identificadores internos para la pantalla del PIN."""
+        schedule = self.get_schedule(now)
+        blocked_devices = [
+            {
+                "device_name": item["device_name"],
+                "sources": [
+                    {
+                        "kind": source["kind"],
+                        "label": source["label"],
+                        "window": source.get("window"),
+                        "ends_at_local": source.get("ends_at_local"),
+                    }
+                    for source in item["sources"]
+                ],
+                "next_unblock_local": item["next_unblock_local"],
+                "next_unblock_time_local": item["next_unblock_time_local"],
+                "next_unblock_today": item["next_unblock_today"],
+                "next_unblock_seconds": item["next_unblock_seconds"],
+                "pending_unblock": item["pending_unblock"],
+            }
+            for item in schedule["blocked_devices"]
+        ]
+        upcoming = [
+            {
+                "kind": item["kind"],
+                "at_local": item["at_local"],
+                "time_local": item["time_local"],
+                "seconds_until": item["seconds_until"],
+                "device_name": item["device_name"],
+                "source_label": item["source_label"],
+                "detail": item["detail"],
+            }
+            for item in schedule["upcoming"]
+        ]
+        return {
+            "now_local": schedule["now_local"],
+            "timezone": schedule["timezone"],
+            "blocked_count": schedule["blocked_count"],
+            "blocked_devices": blocked_devices,
+            "upcoming_count": schedule["upcoming_count"],
+            "upcoming": upcoming,
+            "next_event": upcoming[0] if upcoming else None,
+            "today_blocks": schedule["today_blocks"],
+            "today_unblocks": schedule["today_unblocks"],
+            "automation_enabled": schedule["automation"]["enabled"],
         }

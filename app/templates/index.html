@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Control de pantallas y red</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=5">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=6">
   <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
-  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=5"></script>
+  <script defer src="{{ url_for('static', filename='js/dashboard.js') }}?v=6"></script>
 </head>
 <body>
   <header class="topbar">
@@ -46,6 +46,10 @@
         </p>
       </div>
       <div class="hero__stats">
+        <div class="hero__stat">
+          <span id="statBlockedNow">0</span>
+          <small>bloqueados ahora</small>
+        </div>
         <div class="hero__stat">
           <span id="statBlocks">0</span>
           <small>bloqueos históricos</small>
@@ -96,6 +100,40 @@
         <p class="card__value" id="suppressionStatus">Sin excepción</p>
         <p class="muted" id="suppressionDetail">La automatización sigue activa con normalidad.</p>
         <p class="tiny" id="suppressionActor"></p>
+      </article>
+    </section>
+
+    <section class="grid grid--schedule" aria-label="Estado de bloqueos y agenda del día">
+      <article class="card card--schedule">
+        <div class="card__head card__head--wrap">
+          <div>
+            <h3>Dispositivos bloqueados ahora</h3>
+            <p class="muted">
+              Bloqueos manuales, automáticos y reglas parentales activas, con su
+              próxima hora de desbloqueo.
+            </p>
+          </div>
+          <span class="badge badge--neutral" id="scheduleBlockedBadge">0</span>
+        </div>
+        <div class="blocked-list" id="scheduleBlockedList">
+          <p class="empty">Cargando estado de bloqueos…</p>
+        </div>
+      </article>
+
+      <article class="card card--schedule">
+        <div class="card__head card__head--wrap">
+          <div>
+            <h3>Próximos bloqueos y desbloqueos de hoy</h3>
+            <p class="muted">
+              Horarios en la zona local. La automatización puede agregar bloqueos
+              adicionales según la conexión de los equipos.
+            </p>
+          </div>
+          <span class="badge badge--neutral" id="scheduleUpcomingBadge">0</span>
+        </div>
+        <div class="agenda-list" id="scheduleUpcomingList">
+          <p class="empty">Cargando agenda de hoy…</p>
+        </div>
       </article>
     </section>
 

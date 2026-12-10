@@ -3,34 +3,73 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Acceso · Auditoría de bloqueo MAC</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=4">
+  <title>Acceso · Control de pantallas</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=6">
+  <script defer src="{{ url_for('static', filename='js/login.js') }}?v=1"></script>
 </head>
 <body class="login-body">
-  <main class="login-card">
-    <div class="brand brand--login">
-      <div class="brand__mark" aria-hidden="true">◉</div>
-      <div>
-        <h1>Control de pantallas</h1>
-        <p>Dashboard de auditoría</p>
+  <main class="login-shell">
+    <section class="login-card">
+      <div class="brand brand--login">
+        <div class="brand__mark" aria-hidden="true">◉</div>
+        <div>
+          <h1>Control de pantallas</h1>
+          <p>Dashboard de auditoría</p>
+        </div>
       </div>
-    </div>
-    <h2>Ingresa tu PIN</h2>
-    <p class="muted">
-      El PIN protege el botón que levanta el bloqueo para que solo personas autorizadas
-      puedan hacerlo.
-    </p>
-    {% if error %}
-    <div class="alert alert--error">{{ error }}</div>
-    {% endif %}
-    <form method="post">
-      <label class="field">
-        <span>PIN de acceso</span>
-        <input type="password" name="pin" inputmode="numeric" autocomplete="current-password" autofocus required>
-      </label>
-      <button class="button button--primary button--full" type="submit">Entrar</button>
-    </form>
-    <p class="tiny">El PIN se configura con <code>DASHBOARD_PIN</code> en el archivo <code>.env</code>.</p>
+      <h2>Ingresa tu PIN</h2>
+      <p class="muted">
+        El PIN protege el botón que levanta el bloqueo para que solo personas autorizadas
+        puedan hacerlo.
+      </p>
+      {% if error %}
+      <div class="alert alert--error">{{ error }}</div>
+      {% endif %}
+      <form method="post">
+        <label class="field">
+          <span>PIN de acceso</span>
+          <input type="password" name="pin" inputmode="numeric" autocomplete="current-password" autofocus required>
+        </label>
+        <button class="button button--primary button--full" type="submit">Entrar</button>
+      </form>
+      <p class="tiny">El PIN se configura con <code>DASHBOARD_PIN</code> en el archivo <code>.env</code>.</p>
+    </section>
+
+    <section class="login-status" aria-label="Estado público de bloqueos">
+      <div class="login-status__head">
+        <div>
+          <p class="eyebrow">Información pública</p>
+          <h2>Bloqueos y programación de hoy</h2>
+          <p class="muted">
+            Visible sin PIN para que cualquiera pueda consultar el estado y los
+            próximos horarios. Se actualiza automáticamente.
+          </p>
+        </div>
+        <span class="live-dot" title="Actualización automática"></span>
+      </div>
+
+      <div class="login-status__section">
+        <div class="login-status__title">
+          <h3>Dispositivos bloqueados</h3>
+          <span class="badge badge--neutral" id="publicBlockedBadge">0</span>
+        </div>
+        <div class="blocked-list" id="publicBlockedList">
+          <p class="empty">Cargando estado de bloqueos…</p>
+        </div>
+      </div>
+
+      <div class="login-status__section">
+        <div class="login-status__title">
+          <h3>Próximos bloqueos y desbloqueos</h3>
+          <span class="badge badge--neutral" id="publicUpcomingBadge">0</span>
+        </div>
+        <div class="agenda-list" id="publicUpcomingList">
+          <p class="empty">Cargando agenda de hoy…</p>
+        </div>
+      </div>
+
+      <p class="tiny" id="publicUpdatedAt">Consultando el estado…</p>
+    </section>
   </main>
 </body>
 </html>

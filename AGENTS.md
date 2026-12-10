@@ -26,7 +26,8 @@ Funciones actuales:
 - Configuración interactiva desde la web: automatización, tiempos, zona horaria,
   objetivo, monitoreados y conexión al router se aplican en caliente.
 - Dashboard con PIN en cinco pestañas: Resumen, Dispositivos, Control parental,
-  MAC e historial y Configuración.
+  MAC e historial y Configuración. La pantalla de acceso muestra sin PIN los
+  dispositivos bloqueados y la agenda de bloqueos/desbloqueos del día.
 
 ## Puesta en marcha y comandos
 
@@ -85,13 +86,14 @@ run.py -> app.bootstrap.build_context()
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 58 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 64 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
-API principal bajo `/api/`: `dashboard`, `status`, `connectivity`, `settings`,
+API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
+`settings`,
 `devices` (CRUD y `discover`), `block-now`, `unblock`, `block/<id>/edit`,
 `devices/<key>/mac`, `parental/*`. El PIN protege todo salvo `/healthz`,
-`/login` y los estáticos.
+`/api/public-status`, `/login` y los estáticos.
 
 ## Configuración vigente
 

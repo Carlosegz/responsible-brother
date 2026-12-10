@@ -13,6 +13,7 @@ const state = {
   selectedDevices: new Set(),
   settings: null,
   discovery: null,
+  schedule: null,
 };
 
 const EVENT_LABELS = {
@@ -307,6 +308,9 @@ function renderStatus(status, data) {
       .filter((rule) => rule.active_now)
       .map((rule) => rule.device_key)
   );
+  const manualBlockedMacs = new Set(
+    (status.active_blocks || []).map((block) => normalizedMac(block.mac))
+  );
   const grid = document.getElementById("deviceGrid");
   if (grid) {
     grid.innerHTML = devices
@@ -319,17 +323,17 @@ function renderStatus(status, data) {
           ? "device"
           : "device device--offline";
         const connectionLabel = online ? "Conectado" : unknown ? "Sin datos" : "Desconectado";
-        const stateLabel =
-          device.blocked
-            ? "Bloqueado"
-            : parentalActive.has(device.key)
-            ? "Parental"
-            : connectionLabel;
+        const manuallyBlocked = manualBlockedMacs.has(normalizedMac(device.mac));
+        const stateLabel = manuallyBlocked
+          ? "Bloqueado"
+          : parentalActive.has(device.key)
+          ? "Parental"
+          : connectionLabel;
         const icon = device.key === "projector" ? "▣" : "▤";
         const metaParts = [device.mac];
         if (device.ip) metaParts.push(device.ip);
         if (device.band) metaParts.push(device.band);
-        const blockBadge = device.blocked
+        const blockBadge = manuallyBlocked
           ? '<span class="badge badge--danger badge--table">Bloqueado</span>'
           : parentalActive.has(device.key)
           ? '<span class="badge badge--info badge--table">Parental</span>'
@@ -415,6 +419,129 @@ function renderActiveBlocks(blocks) {
       `
     )
     .join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Bloqueados y agenda del día                                        */
+/* ------------------------------------------------------------------ */
+function formatCountdown(seconds) {
+  const total = Math.max(0, Number(seconds || 0));
+  if (total < 60) return "ahora";
+  const minutes = Math.floor(total / 60);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours > 0) return `en ${hours} h ${rest} min`;
+  return `en ${rest} min`;
+}
+
+function scheduleSourcesText(item) {
+  return (item.sources || [])
+    .map((source) =>
+      source.window ? `${source.label} (${source.window})` : source.label
+    )
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function scheduleUnblockText(item) {
+  if (item.pending_unblock) {
+    return "Desbloqueo pendiente en el próximo chequeo";
+  }
+  if (!item.next_unblock_local) {
+    return "Sin hora de desbloqueo definida";
+  }
+  const when = item.next_unblock_today
+    ? `Hoy ${item.next_unblock_time_local || ""}`
+    : shortDate(item.next_unblock_local);
+  return `Desbloqueo: ${when} · ${formatCountdown(item.next_unblock_seconds)}`;
+}
+
+function renderBlockedSchedule(items) {
+  const container = document.getElementById("scheduleBlockedList");
+  if (!container) return;
+  if (!items.length) {
+    container.innerHTML =
+      '<p class="empty">No hay dispositivos bloqueados en este momento.</p>';
+    return;
+  }
+  container.innerHTML = items
+    .map(
+      (item) => `
+        <article class="blocked-item">
+          <div class="blocked-item__head">
+            <strong>${escapeHtml(item.device_name || "Dispositivo")}</strong>
+            <span class="badge ${
+              item.pending_unblock ? "badge--warning" : "badge--danger"
+            } badge--table">Bloqueado</span>
+          </div>
+          <div class="blocked-item__sources">${escapeHtml(
+            scheduleSourcesText(item)
+          )}</div>
+          <div class="blocked-item__when">${escapeHtml(
+            scheduleUnblockText(item)
+          )}</div>
+        </article>
+      `
+    )
+    .join("");
+}
+
+function renderUpcomingSchedule(items) {
+  const container = document.getElementById("scheduleUpcomingList");
+  if (!container) return;
+  if (!items.length) {
+    container.innerHTML =
+      '<p class="empty">No hay más bloqueos o desbloqueos programados hoy.</p>';
+    return;
+  }
+  container.innerHTML = items
+    .map((item) => {
+      const isBlock = item.kind === "block";
+      const badge = isBlock ? "badge--danger" : "badge--success";
+      const label = isBlock ? "Bloqueo" : "Desbloqueo";
+      const detail = item.detail ? ` · ${item.detail}` : "";
+      return `
+        <article class="agenda-item agenda-item--${isBlock ? "block" : "unblock"}">
+          <span class="agenda-item__time">${escapeHtml(item.time_local || "—")}</span>
+          <div class="agenda-item__body">
+            <strong>${escapeHtml(item.device_name || "Dispositivo")}</strong>
+            <small>${escapeHtml(
+              `${item.source_label || ""}${detail}`
+            )}</small>
+          </div>
+          <div class="agenda-item__meta">
+            <span class="badge ${badge} badge--table">${label}</span>
+            <small>${escapeHtml(formatCountdown(item.seconds_until))}</small>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function renderSchedule(schedule) {
+  state.schedule = schedule || null;
+  const blocked = schedule?.blocked_devices || [];
+  const upcoming = schedule?.upcoming || [];
+
+  const blockedBadge = document.getElementById("scheduleBlockedBadge");
+  if (blockedBadge) {
+    blockedBadge.textContent = String(blocked.length);
+    blockedBadge.className = `badge ${
+      blocked.length ? "badge--danger" : "badge--neutral"
+    }`;
+  }
+  const upcomingBadge = document.getElementById("scheduleUpcomingBadge");
+  if (upcomingBadge) {
+    upcomingBadge.textContent = String(upcoming.length);
+    upcomingBadge.className = `badge ${
+      upcoming.length ? "badge--info" : "badge--neutral"
+    }`;
+  }
+
+  renderBlockedSchedule(blocked);
+  renderUpcomingSchedule(upcoming);
+  setText("statBlockedNow", String(schedule?.blocked_count ?? blocked.length));
 }
 
 /* ------------------------------------------------------------------ */
@@ -825,12 +952,14 @@ function syncMacDeviceSelect(devices) {
 function renderDevicesTab(data) {
   const devices = Object.values(data.status?.devices || {});
   const rules = data.parental?.rules || [];
-  const activeBlocks = data.status?.active_blocks || [];
-  const blockedMacs = new Set(activeBlocks.map((block) => normalizedMac(block.mac)));
+  const scheduleByKey = {};
+  (data.schedule?.blocked_devices || []).forEach((item) => {
+    scheduleByKey[item.device_key] = item;
+  });
 
   setText("deviceTotal", String(devices.length));
   setText("deviceOnline", String(devices.filter((device) => device.connected).length));
-  setText("deviceBlocked", String(devices.filter((device) => blockedMacs.has(normalizedMac(device.mac))).length));
+  setText("deviceBlocked", String(Object.keys(scheduleByKey).length));
   setText("deviceRuleCount", String(rules.length));
 
   state.selectedDevices = new Set(
@@ -846,23 +975,34 @@ function renderDevicesTab(data) {
       body.innerHTML = devices
         .map((device) => {
           const active = activeBlockForDevice(device);
+          const scheduleInfo = scheduleByKey[device.key];
           const ruleCount = rules.filter((rule) => rule.device_key === device.key).length;
           const online = device.connected === true;
           const unknown = device.connected === null || device.connected === undefined;
-          const activeParental = rules.some(
-            (rule) => rule.device_key === device.key && rule.active_now
-          );
           const connection = online
             ? '<span class="badge badge--success badge--table">Conectado</span>'
             : unknown
             ? '<span class="badge badge--neutral badge--table">Sin datos</span>'
             : '<span class="badge badge--warning badge--table">Desconectado</span>';
+          const unblockHint = scheduleInfo
+            ? scheduleInfo.pending_unblock
+              ? "Desbloqueo pendiente"
+              : scheduleInfo.next_unblock_local
+              ? `Hasta ${
+                  scheduleInfo.next_unblock_today
+                    ? scheduleInfo.next_unblock_time_local
+                    : shortDate(scheduleInfo.next_unblock_local)
+                }`
+              : ""
+            : "";
           const block = active
-            ? `<span class="badge badge--danger badge--table" title="Hasta ${escapeHtml(
-                active.planned_end_at_local || ""
-              )}">Bloqueado</span>`
-            : activeParental
-            ? '<span class="badge badge--info badge--table">Parental</span>'
+            ? `<div class="cell-stack"><span class="badge badge--danger badge--table">Bloqueado</span>${
+                unblockHint ? `<small>${escapeHtml(unblockHint)}</small>` : ""
+              }</div>`
+            : scheduleInfo
+            ? `<div class="cell-stack"><span class="badge badge--info badge--table">Parental</span>${
+                unblockHint ? `<small>${escapeHtml(unblockHint)}</small>` : ""
+              }</div>`
             : '<span class="badge badge--neutral badge--table">Libre</span>';
           return `
             <tr>
@@ -2400,6 +2540,7 @@ async function loadDashboard() {
     const data = await apiFetch("/api/dashboard");
     state.data = data;
     renderStatus(data.status, data);
+    renderSchedule(data.schedule);
     renderCharts(data.charts);
     renderBlocks(data.recent_blocks || []);
     renderEvents(data.recent_events || []);

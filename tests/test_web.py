@@ -49,7 +49,30 @@ class WebApiTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertIn("parental", data)
         self.assertIn("mac_management", data)
+        self.assertIn("schedule", data)
+        self.assertEqual(data["schedule"]["blocked_count"], 0)
         self.assertEqual(data["mac_management"]["device_key"], "tablet")
+
+    def test_public_schedule_is_available_without_pin(self):
+        public = self.client.get("/api/public-status")
+        self.assertEqual(public.status_code, 200)
+        self.assertIn("schedule", public.get_json())
+
+        config = replace(self.config, dashboard_pin="1234")
+        app = create_app(self.service, config)
+        client = app.test_client()
+
+        public = client.get("/api/public-status")
+        self.assertEqual(public.status_code, 200)
+        self.assertTrue(public.get_json()["ok"])
+
+        private = client.get("/api/status")
+        self.assertEqual(private.status_code, 401)
+
+        login = client.get("/login")
+        self.assertEqual(login.status_code, 200)
+        self.assertIn(b'id="publicBlockedList"', login.data)
+        self.assertIn(b'id="publicUpcomingList"', login.data)
 
     def test_parental_rule_create_skip_and_delete(self):
         payload = {

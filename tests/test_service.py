@@ -762,6 +762,126 @@ class AutomationServiceTests(unittest.TestCase):
         status = self.service.get_parental_status(now=self.t0)
         self.assertEqual(status["stats"]["rules_count"], 2)
 
+    def test_schedule_reports_blocked_devices_and_upcoming_unblock(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.manual_block(
+            actor, duration_minutes=60, device_keys=["projector"], now=self.t0
+        )
+        schedule = self.service.get_schedule(now=self.t0)
+
+        self.assertEqual(schedule["blocked_count"], 1)
+        blocked = schedule["blocked_devices"][0]
+        self.assertEqual(blocked["device_name"], "Proyector")
+        self.assertEqual(blocked["next_unblock_time_local"], "16:00")
+        self.assertTrue(blocked["next_unblock_today"])
+        self.assertFalse(blocked["pending_unblock"])
+        self.assertEqual(blocked["sources"][0]["label"], "Bloqueo manual")
+
+        self.assertEqual(schedule["today_unblocks"], 1)
+        self.assertEqual(schedule["today_blocks"], 0)
+        self.assertEqual(schedule["upcoming"][0]["kind"], "unblock")
+        self.assertEqual(
+            schedule["upcoming"][0]["source_label"], "Fin de bloqueo manual"
+        )
+
+    def test_schedule_includes_parental_blocks_and_today_starts(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        self.service.create_parental_rule(
+            actor,
+            device_key="projector",
+            name="Noche",
+            days=[6],
+            start_minute=18 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        schedule = self.service.get_schedule(now=self.t0)
+
+        self.assertEqual(
+            {item["device_name"] for item in schedule["blocked_devices"]},
+            {"Tablet"},
+        )
+        tablet = schedule["blocked_devices"][0]
+        self.assertEqual(tablet["sources"][0]["kind"], "parental")
+        self.assertEqual(tablet["next_unblock_time_local"], "16:00")
+        self.assertFalse(tablet["has_manual_block"])
+
+        events = [
+            (item["kind"], item["device_name"], item["time_local"])
+            for item in schedule["upcoming"]
+        ]
+        self.assertIn(("unblock", "Tablet", "16:00"), events)
+        self.assertIn(("block", "Proyector", "18:00"), events)
+        self.assertIn(("unblock", "Proyector", "20:00"), events)
+        self.assertEqual(schedule["today_blocks"], 1)
+        self.assertEqual(schedule["today_unblocks"], 2)
+
+    def test_public_schedule_hides_mac_and_internal_ids(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.manual_block(
+            actor, duration_minutes=30, device_keys=["tablet"], now=self.t0
+        )
+        public = self.service.get_public_schedule(now=self.t0)
+
+        blocked = public["blocked_devices"][0]
+        self.assertEqual(blocked["device_name"], "Tablet")
+        self.assertNotIn("mac", blocked)
+        self.assertNotIn("block_ids", blocked)
+        self.assertNotIn("rule_id", blocked["sources"][0])
+        self.assertNotIn("mac", public["upcoming"][0])
+
+    def test_schedule_does_not_announce_unblock_still_blocked_by_other_source(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        self.service.manual_block(
+            actor,
+            duration_minutes=180,
+            device_keys=["tablet"],
+            now=self.t0,
+        )
+        schedule = self.service.get_schedule(now=self.t0)
+
+        tablet = schedule["blocked_devices"][0]
+        self.assertEqual(tablet["next_unblock_time_local"], "18:00")
+        tablet_events = [
+            item
+            for item in schedule["upcoming"]
+            if item["device_name"] == "Tablet"
+        ]
+        self.assertEqual(len(tablet_events), 1)
+        self.assertEqual(tablet_events[0]["kind"], "unblock")
+        self.assertEqual(tablet_events[0]["time_local"], "18:00")
+        self.assertIn("Fin de bloqueo manual", tablet_events[0]["source_label"])
+
+    def test_schedule_marks_rest_of_day_unblock_as_24_00(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.manual_block(
+            actor, until_end_of_day=True, device_keys=["projector"], now=self.t0
+        )
+        schedule = self.service.get_schedule(now=self.t0)
+
+        blocked = schedule["blocked_devices"][0]
+        self.assertEqual(blocked["next_unblock_time_local"], "24:00")
+        self.assertTrue(blocked["next_unblock_today"])
+        self.assertEqual(schedule["upcoming"][0]["time_local"], "24:00")
+
     def test_settings_update_persists_and_applies(self):
         actor = ActorContext(name="Marta", source="dashboard")
         result = self.service.update_settings(

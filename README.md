@@ -254,11 +254,20 @@ Archivo: `data/audit.db` (SQLite). Tablas principales:
 - Estado de los dispositivos y última verificación.
 - Lista de bloqueos activos, con tiempo restante y acciones por bloqueo.
 - Desbloqueos activos por dispositivo y hora en que terminan.
+- **Dispositivos bloqueados ahora**: bloqueos manuales, automáticos y reglas
+  parentales activas, con la próxima hora de desbloqueo.
+- **Próximos bloqueos y desbloqueos de hoy**: agenda con hora local, dispositivo
+  y origen. Solo muestra cambios reales de estado (por ejemplo, no anuncia un
+  desbloqueo si otra regla mantiene el equipo bloqueado).
 - Gráfico de eventos por día (14 días).
 - Gráfico de motivos de desbloqueo (30 días).
 - Ranking de personas que más desbloquean (30 días).
 - Tabla de bloqueos recientes y auditoría completa.
 - Botones para bloquear o desbloquear con selección múltiple.
+
+La **pantalla de acceso con PIN** también muestra, sin autenticación, los
+dispositivos bloqueados y la agenda de hoy. El endpoint público
+`/api/public-status` omite MAC e identificadores internos.
 
 ### Dispositivos
 
@@ -300,6 +309,9 @@ Archivo: `data/audit.db` (SQLite). Tablas principales:
   HTTPS/VPN y cambia el PIN.
 - El PIN protege las acciones, pero no reemplaza un sistema de autenticación
   fuerte.
+- La pantalla de acceso muestra un resumen público de bloqueos y agenda sin
+  pedir PIN; no incluye MACs ni identificadores internos. Si no quieres esa
+  exposición, no publiques el puerto fuera de la LAN.
 - El PC que ejecuta `run.py` debe estar encendido para la automatización y para
   liberar reglas parentales cuando terminan.
 - Los dispositivos se administran desde la web y viven en SQLite. `config.yaml`
@@ -349,11 +361,13 @@ Cubren:
 - registro, descubrimiento, edición y borrado protegido de dispositivos;
 - persistencia y aplicación de la configuración interactiva;
 - cambio de MAC y estadísticas de historial para cualquier dispositivo;
+- estado de dispositivos bloqueados y agenda de bloqueos/desbloqueos del día,
+  incluyendo reglas que cruzan medianoche;
 - lectura tolerante al cierre TLS, sesión reemplazada y parseo del modo de MAC
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **58/58 pruebas OK**.
+Actualmente son **64/64 pruebas OK**.
 
 Pruebas reales realizadas:
 

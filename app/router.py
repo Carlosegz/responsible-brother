@@ -303,6 +303,18 @@ class RouterClient:
     def _looks_like_login(self, text: str) -> bool:
         return "syspasswd" in text and "logIn_mhs.cgi" in text
 
+    @staticmethod
+    def _redirect_location_from_body(text: str) -> str | None:
+        """Extrae un redirect que algunos CGI devuelven dentro del cuerpo.
+
+        ``network_map_draw.cgi`` responde HTTP 302 sin cabecera ``Location``
+        cuando la sesión ya no es válida; en su lugar escribe una línea
+        ``Location: /cgi-bin/logIn_mhs.cgi`` dentro del HTML. Sin este respaldo
+        el cliente ve una redirección vacía y no intenta reautenticarse.
+        """
+        match = re.search(r"(?im)^\s*Location:\s*([^\s<]+)", text)
+        return match.group(1).strip() if match else None
+
     def _looks_like_session_expired(self, text: str) -> bool:
         """Detecta la página de sesión reemplazada que devuelve el router.
 
@@ -387,7 +399,11 @@ class RouterClient:
 
             if response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("Location", "")
-                if retry_auth and ("login" in location.lower() or "logIn" in location):
+                if not location:
+                    location = self._redirect_location_from_body(response_text) or ""
+                if retry_auth and (
+                    "login" in location.lower() or "logIn" in location
+                ):
                     LOGGER.info("La sesión del router expiró; reautenticando.")
                     self.login()
                     return self._request(

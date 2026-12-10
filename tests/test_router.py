@@ -24,6 +24,14 @@ window.parent.location.href="/cgi-bin/logIn_soporte.cgi";
 </head>
 """
 
+# Algunos CGI del portal (network_map_draw.cgi) responden 302 sin cabecera
+# Location y escriben el destino dentro del cuerpo.
+BROKEN_LOGIN_REDIRECT_PAGE = """
+<html><body>
+Location: /cgi-bin/logIn_mhs.cgi
+</body></html>
+"""
+
 
 class ChunkedRaw:
     """Simula el cuerpo y el cierre TLS abrupto del portal."""
@@ -125,6 +133,37 @@ class RouterClientTests(unittest.TestCase):
             self.assertIn('NAME="FltMacMode0"', response.text)
         finally:
             router.close()
+
+    def test_request_reauthenticates_when_redirect_location_is_in_body(self):
+        router = make_router()
+        try:
+            router.session = QueuedSession(
+                [
+                    make_response(
+                        [BROKEN_LOGIN_REDIRECT_PAGE.encode("utf-8")],
+                        status_code=302,
+                        url="https://router.test/cgi-bin/network_map_draw.cgi",
+                    ),
+                    make_response([MAC_PAGE.encode("utf-8")]),
+                ]
+            )
+            logins: list[bool] = []
+            router.login = lambda: logins.append(True)  # type: ignore[method-assign]
+
+            with patch("app.router.time.sleep"):
+                response = router._request("GET", "/cgi-bin/network_map_draw.cgi")
+
+            self.assertEqual(len(logins), 1)
+            self.assertIn('NAME="FltMacMode0"', response.text)
+        finally:
+            router.close()
+
+    def test_redirect_location_from_body(self):
+        self.assertEqual(
+            RouterClient._redirect_location_from_body(BROKEN_LOGIN_REDIRECT_PAGE),
+            "/cgi-bin/logIn_mhs.cgi",
+        )
+        self.assertIsNone(RouterClient._redirect_location_from_body(MAC_PAGE))
 
     def test_get_mac_auth_mode_retries_until_field_appears(self):
         router = make_router()

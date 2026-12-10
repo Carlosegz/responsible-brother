@@ -86,7 +86,7 @@ run.py -> app.bootstrap.build_context()
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 67 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 69 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,

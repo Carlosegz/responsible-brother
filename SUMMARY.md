@@ -91,6 +91,8 @@ Correcciones en `app/router.py`:
 
 - lectura por streaming que conserva el cuerpo completo;
 - detección de la página de sesión reemplazada y reautenticación automática;
+- detección del 302 sin cabecera `Location` de `network_map_draw.cgi`, que
+  escribe el destino dentro del cuerpo;
 - lock reentrante para serializar el acceso;
 - parseo flexible de `FltMacMode0` y reintentos;
 - reintento de la lista de MACs si llega incompleta.
@@ -214,9 +216,10 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 64/64 OK |
+| `python -m unittest discover -s tests -v` | 69/69 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
+| Descubrimiento con sesión reemplazada | OK, reautentica solo y devuelve los equipos |
 | Lectura de MAC Authentication con sesión reemplazada | OK, reautentica solo |
 | Lectura tolerante al cierre TLS abrupto | OK, conserva el cuerpo |
 | Bloqueo manual real del proyector por 10 minutos | OK, Deny + MAC correcta |
@@ -285,7 +288,8 @@ python scripts/unblock_day.py --actor "Nombre" --reason "Motivo" --minutes 45
 - Host, puerto, base de datos, logs y credenciales de `.env` siguen requiriendo
   reiniciar `run.py`; el resto se aplica al guardar.
 - El portal admite una sola sesión. Si otro proceso o el navegador inicia
-  sesión, el cliente detecta la página de reemplazo y se reautentica solo.
+  sesión, el cliente detecta la página de reemplazo o el redirect anómalo de
+  `network_map_draw.cgi` y se reautentica solo.
 - El cierre TLS abrupto del router se tolera al leer las respuestas.
 - El PC debe estar encendido para que el scheduler y las reglas parentales
   funcionen. Si se apaga, el router conserva los Deny activos.

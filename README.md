@@ -165,7 +165,7 @@ aplicar Deny y agregar las MACs, el bloqueo cubre ambas bandas.
 
 La pestaña **Control parental** permite crear reglas por **dispositivo
 registrado**, no por MAC. Al crear una regla puedes marcar varios dispositivos:
-se genera una regla equivalente para cada uno.
+se guarda una sola regla agrupada, con una fila interna por dispositivo.
 
 - Nombre de la regla.
 - Días de la semana.
@@ -174,7 +174,10 @@ se genera una regla equivalente para cada uno.
 - `24:00` como hora de fin.
 - Regla habilitada/deshabilitada.
 - **Omitir hoy**: desactiva la regla solo por la fecha local actual; se
-  reactiva automáticamente al día siguiente.
+  reactiva automáticamente al día siguiente. Puedes omitir la regla completa
+  desde su encabezado o solo un dispositivo dentro del desplegable.
+- Editar o eliminar una regla desde su encabezado afecta a todos sus
+  dispositivos.
 - Registro de creación, edición, eliminación, omisión y reactivación.
 - Gráfico de minutos bloqueados por día y dispositivo (14 días).
 
@@ -280,9 +283,10 @@ dispositivos bloqueados y la agenda de hoy. El endpoint público
 
 ### Control parental
 
-- Reglas por dispositivo, estado actual y próxima ejecución.
+- Reglas agrupadas en desplegables, con estado actual y próxima ejecución.
 - Creación para varios dispositivos a la vez.
-- Botones para omitir/reactivar hoy, editar o eliminar.
+- Acciones de la regla (omitir/reactivar, editar o eliminar) en el encabezado.
+- Omisión independiente por cada dispositivo dentro del desplegable.
 - Estadísticas y gráfico de minutos bloqueados.
 - Registro parental.
 

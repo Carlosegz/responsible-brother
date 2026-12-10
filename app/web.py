@@ -760,6 +760,105 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 500,
             )
 
+    @app.route("/api/parental/groups/<group_key>", methods=["PUT"])
+    def api_parental_group_update(group_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            result = service.update_parental_group(
+                actor,
+                group_key,
+                name=str(payload.get("name") or ""),
+                days=payload.get("days") or [],
+                start_minute=payload.get("start_minute"),
+                end_minute=payload.get("end_minute"),
+                enabled=_as_bool(payload.get("enabled"), True),
+            )
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al actualizar regla parental agrupada.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se actualizó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado actualizando regla parental agrupada.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/groups/<group_key>", methods=["DELETE"])
+    def api_parental_group_delete(group_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            return jsonify(service.delete_parental_group(actor, group_key))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al eliminar regla parental agrupada.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se eliminó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado eliminando regla parental agrupada.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado eliminando la regla."}
+                ),
+                500,
+            )
+
+    @app.route("/api/parental/groups/<group_key>/skip", methods=["POST"])
+    def api_parental_group_skip(group_key: str) -> Any:
+        payload = request.get_json(silent=True) or {}
+        try:
+            actor = _require_actor(payload, service.config)
+            result = service.set_parental_group_skip(
+                actor,
+                group_key,
+                _as_bool(payload.get("skip"), True),
+                reason=str(payload.get("reason") or "").strip() or None,
+            )
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RouterError as exc:
+            LOGGER.exception("Fallo del router al omitir regla parental agrupada.")
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"La regla se actualizó, pero el router falló: {exc}",
+                    }
+                ),
+                502,
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado omitiendo regla parental agrupada.")
+            return (
+                jsonify(
+                    {"ok": False, "error": "Error inesperado actualizando la regla."}
+                ),
+                500,
+            )
+
     @app.route("/api/settings", methods=["GET"])
     def api_settings() -> Any:
         return jsonify({"ok": True, "settings": service.get_settings_payload()})

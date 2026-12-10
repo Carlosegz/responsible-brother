@@ -138,8 +138,11 @@ reconciliaciones para evitar carreras entre scheduler y dashboard.
 
 ### Control parental
 
-`parental_rules` guarda dispositivo, días, minutos de inicio/fin y estado.
-`parental_skips` guarda las omisiones por fecha local. `process_parental`:
+`parental_rules` guarda dispositivo, `group_key`, días, minutos de inicio/fin y
+estado. Las reglas creadas para varios dispositivos comparten `group_key` y se
+editan/eliminan como una sola regla, aunque conserven una fila y una omisión
+independiente por equipo. `parental_skips` guarda las omisiones por fecha local.
+`process_parental`:
 
 - calcula reglas activas, incluyendo rangos nocturnos;
 - abre/cierra sesiones para estadísticas;
@@ -195,8 +198,9 @@ Cinco pestañas:
   auditoría.
 - **Dispositivos**: tabla, alta manual, descubrimiento desde el router,
   selección múltiple, edición, borrado protegido y accesos a MAC/reglas.
-- **Control parental**: reglas para varios dispositivos, estado, omitir hoy,
-  editar/eliminar, gráfico de minutos bloqueados y registro parental.
+- **Control parental**: reglas agrupadas en desplegables, estado, omitir la
+  regla completa o un dispositivo, editar/eliminar la regla, gráfico de minutos
+  bloqueados y registro parental.
 - **MAC e historial**: selector de dispositivo, MAC actual, estadísticas de
   cambios, búsqueda en el mapa de red, confirmación manual, gráfico e historial.
 - **Configuración**: automatización, tiempos, objetivo/monitoreados, zona

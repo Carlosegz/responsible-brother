@@ -9,6 +9,8 @@ const state = {
   macCandidates: null,
   selectedMac: null,
   ruleEditingId: null,
+  ruleEditingGroup: null,
+  expandedParentalGroups: new Set(),
   editingBlockId: null,
   selectedDevices: new Set(),
   settings: null,
@@ -836,63 +838,198 @@ function ruleDaysText(days) {
   return days.map((day) => DAY_LABELS[Number(day)] || "?").join(", ");
 }
 
+function groupParentalRules(rules) {
+  const grouped = new Map();
+  rules.forEach((rule) => {
+    const key = rule.group_key || `legacy-${rule.id}`;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(rule);
+  });
+  return [...grouped.entries()].map(([groupKey, groupRules]) => {
+    const ordered = [...groupRules].sort((a, b) =>
+      String(a.device_name).localeCompare(String(b.device_name), "es")
+    );
+    const enabledRules = ordered.filter((rule) => rule.enabled);
+    const skippedRules = enabledRules.filter((rule) => rule.skipped_today);
+    const activeRules = enabledRules.filter((rule) => rule.active_now);
+    const first = ordered[0];
+    let status = "scheduled";
+    if (!enabledRules.length) status = "disabled";
+    else if (skippedRules.length === enabledRules.length) status = "skipped";
+    else if (activeRules.length) status = "active";
+    const nextStarts = enabledRules
+      .map((rule) => rule.next_start_local)
+      .filter(Boolean)
+      .sort();
+    return {
+      group_key: groupKey,
+      name: first.name,
+      days: first.days,
+      start_time: first.start_time,
+      end_time: first.end_time,
+      start_minute: first.start_minute,
+      end_minute: first.end_minute,
+      enabled: enabledRules.length > 0,
+      status,
+      skipped_today:
+        enabledRules.length > 0 &&
+        skippedRules.length === enabledRules.length,
+      any_skipped: skippedRules.length > 0,
+      skipped_count: skippedRules.length,
+      active_count: activeRules.length,
+      device_count: ordered.length,
+      next_start_local: nextStarts.length ? nextStarts[0] : null,
+      rules: ordered,
+    };
+  });
+}
+
+function renderParentalDeviceRow(rule) {
+  const status = RULE_STATUS_LABELS[rule.status] || rule.status;
+  const badge = RULE_STATUS_BADGES[rule.status] || "badge--neutral";
+  const toggleLabel = rule.skipped_today ? "Reactivar hoy" : "Omitir hoy";
+  const next = rule.next_start_local
+    ? `<span class="tiny">Próxima: ${escapeHtml(rule.next_start_local)}</span>`
+    : "";
+  return `
+    <div class="rule-device">
+      <div class="rule-device__info">
+        <strong>${escapeHtml(rule.device_name)}</strong>
+        <span class="badge ${badge} badge--table">${escapeHtml(status)}</span>
+        ${next}
+      </div>
+      <button class="button button--ghost rule-device__action" type="button"
+        data-rule-skip="${rule.id}" data-skip="${rule.skipped_today ? "false" : "true"}">
+        ${toggleLabel}
+      </button>
+    </div>
+  `;
+}
+
+function renderParentalGroup(group, index) {
+  const status = RULE_STATUS_LABELS[group.status] || group.status;
+  const badge = RULE_STATUS_BADGES[group.status] || "badge--neutral";
+  const css =
+    group.status === "active"
+      ? " rule-card--active"
+      : group.status === "skipped"
+      ? " rule-card--skipped"
+      : "";
+  const expanded = state.expandedParentalGroups.has(group.group_key);
+  const allSkipped = Boolean(group.skipped_today);
+  const groupToggleLabel = allSkipped
+    ? group.device_count > 1
+      ? "Reactivar todos hoy"
+      : "Reactivar hoy"
+    : group.device_count > 1
+    ? "Omitir todos hoy"
+    : "Omitir hoy";
+  const next = group.next_start_local
+    ? `<span>Próxima: ${escapeHtml(group.next_start_local)}</span>`
+    : "";
+  const deviceWord = group.device_count === 1 ? "dispositivo" : "dispositivos";
+  const skippedNote =
+    group.any_skipped && !allSkipped
+      ? `<span class="badge badge--warning badge--table">${group.skipped_count}/${group.device_count} omitidos</span>`
+      : "";
+  const bodyId = `ruleGroupBody${index}`;
+  const singleDevice =
+    group.device_count === 1 && group.rules.length
+      ? `<span><strong>${escapeHtml(group.rules[0].device_name)}</strong></span>`
+      : "";
+  return `
+    <article class="rule-card rule-card--group${css}">
+      <div class="rule-card__summary">
+        <div class="rule-card__head">
+          <button class="rule-toggle" type="button"
+            data-rule-group-toggle="${escapeHtml(group.group_key)}"
+            aria-expanded="${expanded ? "true" : "false"}" aria-controls="${bodyId}">
+            <span class="rule-toggle__chevron" aria-hidden="true">▸</span>
+            <strong>${escapeHtml(group.name)}</strong>
+          </button>
+          <span class="badge ${badge} badge--table">${escapeHtml(status)}</span>
+          <span class="badge badge--info badge--table">${group.device_count} ${deviceWord}</span>
+          ${skippedNote}
+        </div>
+        <div class="rule-card__meta">
+          ${singleDevice}
+          <span>${escapeHtml(ruleDaysText(group.days))}</span>
+          <span>${escapeHtml(group.start_time)} – ${escapeHtml(group.end_time)}</span>
+          ${next}
+        </div>
+      </div>
+      <div class="rule-card__actions rule-card__actions--group">
+        <button class="button button--ghost" type="button"
+          data-rule-group-skip="${escapeHtml(group.group_key)}"
+          data-skip="${allSkipped ? "false" : "true"}">
+          ${groupToggleLabel}
+        </button>
+        <button class="button button--ghost" type="button"
+          data-rule-group-edit="${escapeHtml(group.group_key)}">Editar</button>
+        <button class="button button--ghost" type="button"
+          data-rule-group-delete="${escapeHtml(group.group_key)}">Eliminar</button>
+      </div>
+      <div class="rule-card__devices" id="${bodyId}" ${expanded ? "" : "hidden"}>
+        <div class="rule-card__devices-head">
+          <strong>Dispositivos</strong>
+          <span class="tiny">Las omisiones son independientes por equipo</span>
+        </div>
+        ${(group.rules || []).map(renderParentalDeviceRow).join("")}
+      </div>
+    </article>
+  `;
+}
+
+function toggleParentalGroup(button) {
+  const groupKey = button.dataset.ruleGroupToggle;
+  const article = button.closest(".rule-card--group");
+  const body = article?.querySelector(".rule-card__devices");
+  if (!groupKey || !body) return;
+  const expanded = button.getAttribute("aria-expanded") !== "true";
+  button.setAttribute("aria-expanded", expanded ? "true" : "false");
+  body.hidden = !expanded;
+  if (expanded) state.expandedParentalGroups.add(groupKey);
+  else state.expandedParentalGroups.delete(groupKey);
+}
+
 function renderParental(data) {
   state.parental = data || {};
   const stats = data?.stats || {};
-  setText("parentalRulesCount", String(stats.rules_count ?? 0));
-  setText("parentalActiveCount", String(stats.active_now_count ?? 0));
-  setText("parentalSkippedCount", String(stats.skipped_today_count ?? 0));
+  const rules = data?.rules || [];
+  const groups =
+    Array.isArray(data?.groups) && data.groups.length
+      ? data.groups
+      : groupParentalRules(rules);
+  if (!Array.isArray(state.parental.groups)) {
+    state.parental.groups = groups;
+  }
+  const activeGroups = groups.filter((group) => group.status === "active").length;
+  const skippedGroups = groups.filter((group) => group.status === "skipped").length;
+  setText(
+    "parentalRulesCount",
+    String(stats.groups_count ?? groups.length)
+  );
+  setText(
+    "parentalActiveCount",
+    String(stats.groups_active_now_count ?? activeGroups)
+  );
+  setText(
+    "parentalSkippedCount",
+    String(stats.groups_skipped_today_count ?? skippedGroups)
+  );
   const blockedNames = (stats.blocked_devices || [])
     .map((key) => deviceName(key))
     .join(", ");
   setText("parentalBlockedDevices", blockedNames || "—");
 
   const container = document.getElementById("parentalRules");
-  const rules = data?.rules || [];
   if (container) {
-    if (!rules.length) {
+    if (!groups.length) {
       container.innerHTML =
         '<p class="empty">No hay reglas parentales. Crea la primera con “Nueva regla”.</p>';
     } else {
-      container.innerHTML = rules
-        .map((rule) => {
-          const status = RULE_STATUS_LABELS[rule.status] || rule.status;
-          const badge = RULE_STATUS_BADGES[rule.status] || "badge--neutral";
-          const css =
-            rule.status === "active"
-              ? " rule-card--active"
-              : rule.status === "skipped"
-              ? " rule-card--skipped"
-              : "";
-          const next = rule.next_start_local
-            ? `<span>Próxima: ${escapeHtml(rule.next_start_local)}</span>`
-            : "";
-          const toggleLabel = rule.skipped_today ? "Reactivar hoy" : "Omitir hoy";
-          return `
-            <article class="rule-card${css}">
-              <div>
-                <div class="rule-card__head">
-                  <strong>${escapeHtml(rule.name)}</strong>
-                  <span class="badge ${badge} badge--table">${escapeHtml(status)}</span>
-                </div>
-                <div class="rule-card__meta">
-                  <span><strong>${escapeHtml(rule.device_name)}</strong></span>
-                  <span>${escapeHtml(ruleDaysText(rule.days))}</span>
-                  <span>${escapeHtml(rule.start_time)} – ${escapeHtml(rule.end_time)}</span>
-                  ${next}
-                </div>
-              </div>
-              <div class="rule-card__actions">
-                <button class="button button--ghost" type="button"
-                  data-rule-skip="${rule.id}" data-skip="${rule.skipped_today ? "false" : "true"}">
-                  ${toggleLabel}
-                </button>
-                <button class="button button--ghost" type="button" data-rule-edit="${rule.id}">Editar</button>
-                <button class="button button--ghost" type="button" data-rule-delete="${rule.id}">Eliminar</button>
-              </div>
-            </article>
-          `;
-        })
+      container.innerHTML = groups
+        .map((group, index) => renderParentalGroup(group, index))
         .join("");
     }
   }
@@ -952,6 +1089,10 @@ function syncMacDeviceSelect(devices) {
 function renderDevicesTab(data) {
   const devices = Object.values(data.status?.devices || {});
   const rules = data.parental?.rules || [];
+  const ruleGroups =
+    Array.isArray(data.parental?.groups) && data.parental.groups.length
+      ? data.parental.groups
+      : groupParentalRules(rules);
   const scheduleByKey = {};
   (data.schedule?.blocked_devices || []).forEach((item) => {
     scheduleByKey[item.device_key] = item;
@@ -960,7 +1101,7 @@ function renderDevicesTab(data) {
   setText("deviceTotal", String(devices.length));
   setText("deviceOnline", String(devices.filter((device) => device.connected).length));
   setText("deviceBlocked", String(Object.keys(scheduleByKey).length));
-  setText("deviceRuleCount", String(rules.length));
+  setText("deviceRuleCount", String(ruleGroups.length));
 
   state.selectedDevices = new Set(
     [...state.selectedDevices].filter((key) => devices.some((device) => device.key === key))
@@ -2331,52 +2472,83 @@ function setRuleRange(start, end) {
   updateRuleRangeHint();
 }
 
-function renderRuleDevices(selectedKeys, lockedKey = null) {
+function renderRuleDevices(selectedKeys, lockedKeys = [], hintText = null) {
   const container = document.getElementById("ruleDevices");
   if (!container) return;
   const selected = new Set(selectedKeys);
+  const locked = new Set(lockedKeys);
   const devices = currentDevices();
   container.innerHTML =
     devices
       .map((device) =>
         deviceCheckHtml(device, {
           checked: selected.has(device.key),
-          disabled: Boolean(lockedKey && device.key !== lockedKey),
+          disabled: locked.has(device.key),
         })
       )
       .join("") || '<p class="empty">No hay dispositivos registrados.</p>';
   const hint = document.getElementById("ruleDeviceHint");
   if (hint) {
-    hint.textContent = lockedKey
-      ? "Al editar, la regla se aplica a un dispositivo. Para varios, crea una regla nueva con selección múltiple."
-      : "Puedes seleccionar varios dispositivos: se crearán reglas equivalentes para cada uno.";
+    hint.textContent =
+      hintText ||
+      (locked.size
+        ? "Los dispositivos de una regla existente no se cambian al editar. Para otro equipo, crea una regla nueva."
+        : "Puedes seleccionar varios dispositivos: se crearán y agruparán en una sola regla parental.");
   }
 }
 
-function openRuleDialog(ruleId = null, preselectedKeys = null) {
-  state.ruleEditingId = ruleId;
-  const rule = (state.parental?.rules || []).find(
-    (item) => Number(item.id) === Number(ruleId)
+function openRuleDialog(ruleId = null, preselectedKeys = null, groupKey = null) {
+  const groups = state.parental?.groups || [];
+  const group = groupKey
+    ? groups.find((item) => item.group_key === groupKey) || null
+    : null;
+  const rule = group
+    ? null
+    : (state.parental?.rules || []).find(
+        (item) => Number(item.id) === Number(ruleId)
+      );
+  state.ruleEditingId = rule ? Number(rule.id) : null;
+  state.ruleEditingGroup = group ? group.group_key : null;
+  const base = group || rule;
+  const deviceCount = group ? group.device_count : rule ? 1 : 0;
+  setText(
+    "ruleDialogTitle",
+    base
+      ? group && deviceCount > 1
+        ? `Editar regla (${deviceCount} dispositivos)`
+        : "Editar regla"
+      : "Nueva regla"
   );
-  setText("ruleDialogTitle", rule ? "Editar regla" : "Nueva regla");
   const idField = document.getElementById("ruleId");
   if (idField) idField.value = rule ? String(rule.id) : "";
   const name = document.getElementById("ruleName");
-  if (name) name.value = rule ? rule.name : "";
+  if (name) name.value = base ? base.name : "";
   const enabled = document.getElementById("ruleEnabled");
-  if (enabled) enabled.checked = rule ? Boolean(rule.enabled) : true;
-  const selected = rule
+  if (enabled) enabled.checked = base ? Boolean(base.enabled) : true;
+  const selected = group
+    ? (group.rules || []).map((item) => item.device_key)
+    : rule
     ? [rule.device_key]
     : Array.isArray(preselectedKeys)
     ? preselectedKeys
     : [];
-  renderRuleDevices(selected, rule ? rule.device_key : null);
+  const locked = group
+    ? selected
+    : rule
+    ? [rule.device_key]
+    : [];
+  const hint = group
+    ? `Esta regla agrupa ${group.device_count} dispositivo(s). Los cambios de nombre, días, horario y estado se aplican a todos; las omisiones se gestionan por equipo en el desplegable.`
+    : rule
+    ? "Al editar, el dispositivo de la regla no se cambia. Para otro equipo, crea una regla nueva."
+    : null;
+  renderRuleDevices(selected, locked, hint);
   document.querySelectorAll('input[name="ruleDay"]').forEach((input) => {
-    input.checked = rule ? (rule.days || []).includes(Number(input.value)) : false;
+    input.checked = base ? (base.days || []).includes(Number(input.value)) : false;
   });
   setRuleRange(
-    rule ? Number(rule.start_minute) : 1320,
-    rule ? Number(rule.end_minute) : 1380
+    base ? Number(base.start_minute) : 1320,
+    base ? Number(base.end_minute) : 1380
   );
   const actor = document.getElementById("ruleActor");
   if (actor) actor.value = getSectionActor();
@@ -2385,6 +2557,8 @@ function openRuleDialog(ruleId = null, preselectedKeys = null) {
 }
 
 function closeRuleDialog() {
+  state.ruleEditingId = null;
+  state.ruleEditingGroup = null;
   setDialogOpen("ruleDialog", false);
 }
 
@@ -2401,7 +2575,7 @@ async function submitRule(event) {
     return;
   }
   const deviceKeys = [
-    ...document.querySelectorAll('#ruleDevices input[type="checkbox"]:checked:not(:disabled)'),
+    ...document.querySelectorAll('#ruleDevices input[type="checkbox"]:checked'),
   ].map((input) => input.value);
   if (!deviceKeys.length) {
     toast("Selecciona al menos un dispositivo.", "error");
@@ -2425,6 +2599,7 @@ async function submitRule(event) {
     return;
   }
   const editing = state.ruleEditingId;
+  const editingGroup = state.ruleEditingGroup;
   const payload = {
     actor,
     name,
@@ -2433,8 +2608,10 @@ async function submitRule(event) {
     end_minute: end,
     enabled: Boolean(document.getElementById("ruleEnabled")?.checked),
   };
-  if (editing) payload.device_key = deviceKeys[0];
-  else payload.device_keys = deviceKeys;
+  if (!editingGroup) {
+    if (editing) payload.device_key = deviceKeys[0];
+    else payload.device_keys = deviceKeys;
+  }
 
   const button = document.getElementById("saveRuleBtn");
   if (button) {
@@ -2443,18 +2620,27 @@ async function submitRule(event) {
   }
   try {
     const data = await apiFetch(
-      editing ? `/api/parental/rules/${editing}` : "/api/parental/rules",
+      editingGroup
+        ? `/api/parental/groups/${encodeURIComponent(editingGroup)}`
+        : editing
+        ? `/api/parental/rules/${editing}`
+        : "/api/parental/rules",
       {
-        method: editing ? "PUT" : "POST",
+        method: editingGroup || editing ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }
     );
     rememberSectionActor("ruleActor");
     closeRuleDialog();
-    const syncError = data.rule?.sync_error;
+    const syncError = data.sync_error ?? data.rule?.sync_error;
     if (syncError) {
       toast(`Regla guardada, pero el router falló: ${syncError}`, "error");
+    } else if (editingGroup) {
+      toast(
+        `Regla actualizada para ${data.count || deviceKeys.length} dispositivo(s).`,
+        "success"
+      );
     } else if (editing) {
       toast("Regla actualizada.", "success");
     } else {
@@ -2499,22 +2685,72 @@ async function toggleRuleSkip(ruleId, skip) {
   }
 }
 
-async function deleteRule(ruleId) {
+function findParentalGroup(groupKey) {
+  return (state.parental?.groups || []).find(
+    (group) => group.group_key === groupKey
+  );
+}
+
+async function toggleGroupSkip(groupKey, skip) {
+  const actor = getSectionActor();
+  if (!actor) {
+    toast("Escribe tu nombre en el panel parental antes de cambiar una regla.", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch(
+      `/api/parental/groups/${encodeURIComponent(groupKey)}/skip`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor, skip }),
+      }
+    );
+    rememberSectionActor("parentalActor");
+    if (data.sync_error) {
+      toast(`Regla guardada, pero el router falló: ${data.sync_error}`, "error");
+    } else {
+      toast(
+        skip
+          ? "Regla omitida hoy para todos sus dispositivos."
+          : "Regla reactivada hoy para todos sus dispositivos.",
+        "success"
+      );
+    }
+    await loadDashboard();
+  } catch (error) {
+    toast(`No se pudo actualizar la regla: ${error.message}`, "error");
+  }
+}
+
+async function deleteRuleGroup(groupKey) {
   const actor = getSectionActor();
   if (!actor) {
     toast("Escribe tu nombre en el panel parental antes de eliminar una regla.", "error");
     return;
   }
-  if (!window.confirm("¿Eliminar esta regla parental? Esta acción no se puede deshacer.")) {
+  const group = findParentalGroup(groupKey);
+  const detail = group
+    ? `“${group.name}” (${group.device_count} dispositivo(s))`
+    : "esta regla parental";
+  if (
+    !window.confirm(
+      `¿Eliminar ${detail}? Esta acción no se puede deshacer.`
+    )
+  ) {
     return;
   }
   try {
-    const data = await apiFetch(`/api/parental/rules/${ruleId}`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actor }),
-    });
+    const data = await apiFetch(
+      `/api/parental/groups/${encodeURIComponent(groupKey)}`,
+      {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actor }),
+      }
+    );
     rememberSectionActor("parentalActor");
+    state.expandedParentalGroups.delete(groupKey);
     if (data.sync_error) {
       toast(`Regla eliminada, pero el router falló: ${data.sync_error}`, "error");
     } else {
@@ -2774,14 +3010,27 @@ function setup() {
     updateRuleRangeHint();
   });
   document.getElementById("parentalRules")?.addEventListener("click", (event) => {
-    const edit = event.target.closest("[data-rule-edit]");
-    if (edit) {
-      openRuleDialog(Number(edit.dataset.ruleEdit));
+    const toggle = event.target.closest("[data-rule-group-toggle]");
+    if (toggle) {
+      toggleParentalGroup(toggle);
       return;
     }
-    const remove = event.target.closest("[data-rule-delete]");
+    const edit = event.target.closest("[data-rule-group-edit]");
+    if (edit) {
+      openRuleDialog(null, null, edit.dataset.ruleGroupEdit);
+      return;
+    }
+    const remove = event.target.closest("[data-rule-group-delete]");
     if (remove) {
-      deleteRule(Number(remove.dataset.ruleDelete));
+      deleteRuleGroup(remove.dataset.ruleGroupDelete);
+      return;
+    }
+    const groupSkip = event.target.closest("[data-rule-group-skip]");
+    if (groupSkip) {
+      toggleGroupSkip(
+        groupSkip.dataset.ruleGroupSkip,
+        groupSkip.dataset.skip === "true"
+      );
       return;
     }
     const skip = event.target.closest("[data-rule-skip]");

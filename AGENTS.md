@@ -86,7 +86,7 @@ run.py -> app.bootstrap.build_context()
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 64 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 67 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
@@ -156,7 +156,9 @@ también requiere reinicio.
   de 30 min.
 - Las reglas parentales de la app son propias y se aplican por MAC
   Authentication. No crees, edites ni borres reglas en el Control Parental del
-  router. La creación múltiple genera una regla por dispositivo.
+  router. La creación múltiple genera una fila por dispositivo unida por
+  `group_key`; editar, eliminar u omitir la regla completa actúa sobre todas sus
+  filas. La omisión individual sigue siendo por dispositivo.
 - Un desbloqueo manual no desactiva las reglas parentales activas; la MAC puede
   seguir en Deny hasta que la regla termine o se omita.
 - No elimines el dispositivo objetivo ni el último dispositivo registrado. Un

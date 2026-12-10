@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS mac_changes (
 CREATE TABLE IF NOT EXISTS parental_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     device_key TEXT NOT NULL,
+    group_key TEXT,
     name TEXT NOT NULL,
     days TEXT NOT NULL,
     start_minute INTEGER NOT NULL,
@@ -287,6 +288,50 @@ class Database:
                     ON parental_sessions (started_at, ended_at)
                     """
                 )
+
+            # Agrupa las filas que se crearon juntas para varios dispositivos.
+            # Las reglas antiguas comparten nombre, horario y created_at, así que
+            # se pueden reconstruir sin perder la separación de reglas distintas.
+            parental_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(parental_rules)"
+                ).fetchall()
+            }
+            if "group_key" not in parental_columns:
+                connection.execute(
+                    "ALTER TABLE parental_rules ADD COLUMN group_key TEXT"
+                )
+            pending_groups = connection.execute(
+                """
+                SELECT id, name, days, start_minute, end_minute, created_at
+                FROM parental_rules
+                WHERE group_key IS NULL OR group_key = ''
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            legacy_groups: dict[tuple[Any, ...], str] = {}
+            for row in pending_groups:
+                signature = (
+                    row["name"],
+                    row["days"],
+                    row["start_minute"],
+                    row["end_minute"],
+                    row["created_at"],
+                )
+                group_key = legacy_groups.setdefault(
+                    signature, f"legacy-{int(row['id'])}"
+                )
+                connection.execute(
+                    "UPDATE parental_rules SET group_key = ? WHERE id = ?",
+                    (group_key, int(row["id"])),
+                )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_parental_rules_group
+                ON parental_rules (group_key)
+                """
+            )
 
     # ------------------------------------------------------------------
     # Bloques
@@ -876,6 +921,7 @@ class Database:
         start_minute: int,
         end_minute: int,
         enabled: bool = True,
+        group_key: str | None = None,
         created_at: datetime | None = None,
     ) -> int:
         moment = to_iso(created_at or utc_now())
@@ -883,12 +929,13 @@ class Database:
             cursor = connection.execute(
                 """
                 INSERT INTO parental_rules (
-                    device_key, name, days, start_minute, end_minute,
+                    device_key, group_key, name, days, start_minute, end_minute,
                     enabled, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     device_key,
+                    group_key,
                     name,
                     json.dumps(days),
                     int(start_minute),
@@ -898,7 +945,13 @@ class Database:
                     moment,
                 ),
             )
-            return int(cursor.lastrowid)
+            rule_id = int(cursor.lastrowid)
+            if not group_key:
+                connection.execute(
+                    "UPDATE parental_rules SET group_key = ? WHERE id = ?",
+                    (f"legacy-{rule_id}", rule_id),
+                )
+            return rule_id
 
     def update_parental_rule(
         self,
@@ -970,6 +1023,14 @@ class Database:
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM parental_rules ORDER BY id ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def list_parental_rules_by_group(self, group_key: str) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM parental_rules WHERE group_key = ? ORDER BY id ASC",
+                (group_key,),
             ).fetchall()
             return [dict(row) for row in rows]
 

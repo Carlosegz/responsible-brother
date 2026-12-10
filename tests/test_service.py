@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -761,6 +762,128 @@ class AutomationServiceTests(unittest.TestCase):
         self.assertIn(TABLET, self.router.mac_auth_entries)
         status = self.service.get_parental_status(now=self.t0)
         self.assertEqual(status["stats"]["rules_count"], 2)
+        self.assertEqual(status["stats"]["groups_count"], 1)
+        self.assertEqual(status["stats"]["groups_active_now_count"], 1)
+        self.assertEqual(status["groups"][0]["device_count"], 2)
+
+    def test_parental_group_skip_update_and_delete_together(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rules = self.service.create_parental_rules(
+            actor,
+            device_keys=["projector", "tablet"],
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        group_keys = {rule["group_key"] for rule in rules}
+        self.assertEqual(len(group_keys), 1)
+        group_key = rules[0]["group_key"]
+
+        single_skip = self.service.set_parental_skip(
+            actor, rules[0]["id"], True, now=self.t0
+        )
+        self.assertTrue(single_skip["skipped_today"])
+        group = self.service.get_parental_status(now=self.t0)["groups"][0]
+        self.assertEqual(group["status"], "active")
+        self.assertTrue(group["any_skipped"])
+        self.assertEqual(group["skipped_count"], 1)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        skipped = self.service.set_parental_group_skip(
+            actor, group_key, True, now=self.t0
+        )
+        self.assertEqual(skipped["count"], 2)
+        self.assertTrue(all(rule["skipped_today"] for rule in skipped["rules"]))
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        group = self.service.get_parental_status(now=self.t0)["groups"][0]
+        self.assertEqual(group["status"], "skipped")
+        self.assertTrue(group["skipped_today"])
+
+        restored = self.service.set_parental_group_skip(
+            actor, group_key, False, now=self.t0
+        )
+        self.assertEqual(restored["count"], 2)
+        self.assertTrue(all(not rule["skipped_today"] for rule in restored["rules"]))
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        updated = self.service.update_parental_group(
+            actor,
+            group_key,
+            name="Noche nueva",
+            days=[5],
+            start_minute=22 * 60,
+            end_minute=23 * 60,
+            enabled=True,
+            now=self.t0,
+        )
+        self.assertEqual(updated["count"], 2)
+        self.assertEqual(
+            {rule["name"] for rule in updated["rules"]}, {"Noche nueva"}
+        )
+        self.assertEqual({tuple(rule["days"]) for rule in updated["rules"]}, {(5,)})
+        self.assertEqual(
+            self.service.get_parental_status(now=self.t0)["groups"][0]["status"],
+            "scheduled",
+        )
+
+        deleted = self.service.delete_parental_group(
+            actor, group_key, now=self.t0
+        )
+        self.assertEqual(deleted["count"], 2)
+        self.assertEqual(
+            self.service.get_parental_status(now=self.t0)["rules"], []
+        )
+
+    def test_legacy_parental_rules_are_grouped_by_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy-parental.db"
+            connection = sqlite3.connect(path)
+            connection.execute(
+                """
+                CREATE TABLE parental_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    days TEXT NOT NULL,
+                    start_minute INTEGER NOT NULL,
+                    end_minute INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            rows = [
+                ("projector", "Noche", "[6]", 840, 1200, "2026-12-01T00:00:00+00:00"),
+                ("tablet", "Noche", "[6]", 840, 1200, "2026-12-01T00:00:00+00:00"),
+                ("tablet", "Tarde", "[6]", 1080, 1200, "2026-12-02T00:00:00+00:00"),
+            ]
+            connection.executemany(
+                """
+                INSERT INTO parental_rules (
+                    device_key, name, days, start_minute, end_minute,
+                    enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                [
+                    (device, name, days, start, end, created, created)
+                    for device, name, days, start, end, created in rows
+                ],
+            )
+            connection.commit()
+            connection.close()
+
+            db = Database(path)
+            db.init_schema()
+            migrated = db.list_parental_rules()
+            self.assertEqual(migrated[0]["group_key"], migrated[1]["group_key"])
+            self.assertNotEqual(migrated[0]["group_key"], migrated[2]["group_key"])
+            db.close()
 
     def test_schedule_reports_blocked_devices_and_upcoming_unblock(self):
         actor = ActorContext(name="Marta", source="dashboard")

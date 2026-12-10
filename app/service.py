@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .actors import ActorContext
@@ -2493,6 +2494,7 @@ class AutomationService:
             status = "scheduled"
         return {
             **rule,
+            "group_key": rule.get("group_key") or f"legacy-{rule['id']}",
             "enabled": bool(rule.get("enabled")),
             "days": days,
             "device_name": device.name if device else device_key,
@@ -2508,6 +2510,59 @@ class AutomationService:
             "created_at_local": self.format_local(rule.get("created_at")),
             "updated_at_local": self.format_local(rule.get("updated_at")),
         }
+
+    def _parental_group_payload(
+        self, group_key: str, rules: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        enabled_rules = [rule for rule in rules if rule["enabled"]]
+        skipped_rules = [rule for rule in enabled_rules if rule["skipped_today"]]
+        if not enabled_rules:
+            status = "disabled"
+        elif len(skipped_rules) == len(enabled_rules):
+            status = "skipped"
+        elif any(rule["active_now"] for rule in enabled_rules):
+            status = "active"
+        else:
+            status = "scheduled"
+        ordered_rules = sorted(
+            rules, key=lambda rule: (rule["device_name"].casefold(), int(rule["id"]))
+        )
+        next_starts = [
+            rule["next_start_local"]
+            for rule in enabled_rules
+            if rule["next_start_local"]
+        ]
+        first = ordered_rules[0]
+        return {
+            "group_key": group_key,
+            "name": first["name"],
+            "days": first["days"],
+            "start_time": first["start_time"],
+            "end_time": first["end_time"],
+            "start_minute": first["start_minute"],
+            "end_minute": first["end_minute"],
+            "enabled": bool(enabled_rules),
+            "status": status,
+            "skipped_today": bool(enabled_rules)
+            and len(skipped_rules) == len(enabled_rules),
+            "any_skipped": bool(skipped_rules),
+            "skipped_count": len(skipped_rules),
+            "active_count": sum(1 for rule in enabled_rules if rule["active_now"]),
+            "device_count": len(rules),
+            "next_start_local": min(next_starts) if next_starts else None,
+            "rules": ordered_rules,
+        }
+
+    def _parental_groups_payload(
+        self, rules: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            grouped.setdefault(rule["group_key"], []).append(rule)
+        return [
+            self._parental_group_payload(group_key, group_rules)
+            for group_key, group_rules in grouped.items()
+        ]
 
     def create_parental_rules(
         self,
@@ -2546,6 +2601,7 @@ class AutomationService:
                 devices=self.config.devices,
             )
         rule_ids: list[int] = []
+        group_key = uuid4().hex
         for key in keys:
             rule_id = self.db.create_parental_rule(
                 device_key=key,
@@ -2554,6 +2610,7 @@ class AutomationService:
                 start_minute=start,
                 end_minute=end,
                 enabled=enabled,
+                group_key=group_key,
                 created_at=moment,
             )
             rule_ids.append(rule_id)
@@ -2701,6 +2758,190 @@ class AutomationService:
             "sync_error": sync_error,
         }
 
+    def _get_parental_group_rules(self, group_key: str) -> list[dict[str, Any]]:
+        rules = self.db.list_parental_rules_by_group(str(group_key or "").strip())
+        if not rules:
+            raise ValueError("La regla parental no existe.")
+        return rules
+
+    def update_parental_group(
+        self,
+        actor: ActorContext,
+        group_key: str,
+        *,
+        name: str,
+        days: Iterable[int],
+        start_minute: int,
+        end_minute: int,
+        enabled: bool,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        rules = self._get_parental_group_rules(group_key)
+        first_device_key = rules[0]["device_key"]
+        clean_name, clean_days, start, end = self._validate_parental_payload(
+            device_key=first_device_key,
+            name=name,
+            days=days,
+            start_minute=start_minute,
+            end_minute=end_minute,
+            devices=self.config.devices,
+        )
+        if any(rule["device_key"] not in self.config.devices for rule in rules):
+            raise ValueError("La regla incluye un dispositivo que ya no existe.")
+        rule_ids: list[int] = []
+        for rule in rules:
+            rule_id = int(rule["id"])
+            device_key = rule["device_key"]
+            self.db.close_open_parental_sessions(
+                rule_id=rule_id,
+                ended_at=moment,
+                end_reason="rule_updated",
+            )
+            self.db.update_parental_rule(
+                rule_id,
+                device_key=device_key,
+                name=clean_name,
+                days=clean_days,
+                start_minute=start,
+                end_minute=end,
+                enabled=enabled,
+                updated_at=moment,
+            )
+            self.db.add_parental_event(
+                event_type="updated",
+                rule_id=rule_id,
+                device_key=device_key,
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=f"Regla '{clean_name}' actualizada.",
+                created_at=moment,
+            )
+            rule_ids.append(rule_id)
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        updated_rules = [
+            self._serialize_parental_rule(self.db.get_parental_rule(rule_id), moment)
+            for rule_id in rule_ids
+        ]
+        for rule in updated_rules:
+            rule["sync_error"] = sync_error
+        return {
+            "group_key": group_key,
+            "rules": updated_rules,
+            "count": len(updated_rules),
+            "sync_error": sync_error,
+        }
+
+    def delete_parental_group(
+        self,
+        actor: ActorContext,
+        group_key: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        rules = self._get_parental_group_rules(group_key)
+        deleted_ids: list[int] = []
+        for rule in rules:
+            rule_id = int(rule["id"])
+            self.db.close_open_parental_sessions(
+                rule_id=rule_id,
+                ended_at=moment,
+                end_reason="rule_deleted",
+            )
+            self.db.delete_parental_rule(rule_id)
+            self.db.add_parental_event(
+                event_type="deleted",
+                rule_id=rule_id,
+                device_key=rule["device_key"],
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=f"Regla '{rule['name']}' eliminada.",
+                created_at=moment,
+            )
+            deleted_ids.append(rule_id)
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        return {
+            "ok": True,
+            "group_key": group_key,
+            "deleted_ids": deleted_ids,
+            "count": len(deleted_ids),
+            "message": "Regla eliminada.",
+            "sync_error": sync_error,
+        }
+
+    def set_parental_group_skip(
+        self,
+        actor: ActorContext,
+        group_key: str,
+        skip: bool,
+        *,
+        reason: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        rules = self._get_parental_group_rules(group_key)
+        skip_date = self.local_now(moment).date().isoformat()
+        rule_ids: list[int] = []
+        for rule in rules:
+            rule_id = int(rule["id"])
+            if skip:
+                self.db.set_parental_skip(
+                    rule_id,
+                    skip_date,
+                    reason=reason,
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    created_at=moment,
+                )
+            else:
+                self.db.remove_parental_skip(rule_id, skip_date)
+            self.db.add_parental_event(
+                event_type="skipped" if skip else "unskipped",
+                rule_id=rule_id,
+                device_key=rule["device_key"],
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=(
+                    (reason + " · " if reason else "")
+                    + (
+                        f"Regla '{rule['name']}' omitida hoy."
+                        if skip
+                        else f"Regla '{rule['name']}' reactivada hoy."
+                    )
+                ),
+                created_at=moment,
+            )
+            rule_ids.append(rule_id)
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        updated_rules = [
+            self._serialize_parental_rule(self.db.get_parental_rule(rule_id), moment)
+            for rule_id in rule_ids
+        ]
+        for rule in updated_rules:
+            rule["sync_error"] = sync_error
+        return {
+            "group_key": group_key,
+            "rules": updated_rules,
+            "count": len(updated_rules),
+            "sync_error": sync_error,
+        }
+
     def set_parental_rule_enabled(
         self,
         actor: ActorContext,
@@ -2820,13 +3061,21 @@ class AutomationService:
             self._serialize_parental_rule(rule, moment)
             for rule in self.db.list_parental_rules()
         ]
+        groups = self._parental_groups_payload(rules)
         active_rules = [rule for rule in rules if rule["active_now"]]
         skipped = [rule for rule in rules if rule["skipped_today"]]
         stats = {
             "rules_count": len(rules),
+            "groups_count": len(groups),
             "enabled_count": sum(1 for rule in rules if rule["enabled"]),
             "active_now_count": len(active_rules),
+            "groups_active_now_count": sum(
+                1 for group in groups if group["status"] == "active"
+            ),
             "skipped_today_count": len(skipped),
+            "groups_skipped_today_count": sum(
+                1 for group in groups if group["status"] == "skipped"
+            ),
             "blocked_devices": sorted(
                 {rule["device_key"] for rule in active_rules}
             ),
@@ -2846,6 +3095,7 @@ class AutomationService:
         ]
         return {
             "rules": rules,
+            "groups": groups,
             "stats": stats,
             "chart": chart,
             "recent_events": events,

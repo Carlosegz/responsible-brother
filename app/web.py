@@ -765,6 +765,14 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
         payload = request.get_json(silent=True) or {}
         try:
             actor = _require_actor(payload, service.config)
+            raw_devices = payload.get("device_keys")
+            device_keys = None
+            if raw_devices is not None:
+                if isinstance(raw_devices, str):
+                    raw_devices = [raw_devices]
+                if not isinstance(raw_devices, (list, tuple)):
+                    raise ValueError("device_keys debe ser una lista de dispositivos.")
+                device_keys = [str(key) for key in raw_devices if key]
             result = service.update_parental_group(
                 actor,
                 group_key,
@@ -773,6 +781,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 start_minute=payload.get("start_minute"),
                 end_minute=payload.get("end_minute"),
                 enabled=_as_bool(payload.get("enabled"), True),
+                device_keys=device_keys,
             )
             return jsonify({"ok": True, **result})
         except ValueError as exc:

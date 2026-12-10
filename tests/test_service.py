@@ -839,6 +839,124 @@ class AutomationServiceTests(unittest.TestCase):
             self.service.get_parental_status(now=self.t0)["rules"], []
         )
 
+    def test_parental_group_update_adds_and_removes_devices(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rules = self.service.create_parental_rules(
+            actor,
+            device_keys=["projector"],
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        group_key = rules[0]["group_key"]
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+
+        added = self.service.update_parental_group(
+            actor,
+            group_key,
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            enabled=True,
+            device_keys=["projector", "tablet"],
+            now=self.t0,
+        )
+        self.assertEqual(added["count"], 2)
+        self.assertEqual(
+            {rule["device_key"] for rule in added["rules"]},
+            {"projector", "tablet"},
+        )
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        group = self.service.get_parental_status(now=self.t0)["groups"][0]
+        self.assertEqual(group["device_count"], 2)
+        self.assertEqual(len(group["rules"]), 2)
+
+        removed = self.service.update_parental_group(
+            actor,
+            group_key,
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            enabled=True,
+            device_keys=["tablet"],
+            now=self.t0,
+        )
+        self.assertEqual(removed["count"], 1)
+        self.assertEqual(removed["rules"][0]["device_key"], "tablet")
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+        group = self.service.get_parental_status(now=self.t0)["groups"][0]
+        self.assertEqual(group["device_count"], 1)
+
+        deleted = self.service.delete_parental_group(
+            actor, group_key, now=self.t0
+        )
+        self.assertEqual(deleted["count"], 1)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(
+            self.service.get_parental_status(now=self.t0)["rules"], []
+        )
+        event_types = [
+            event["event_type"]
+            for event in self.db.recent_parental_events()
+        ]
+        self.assertIn("created", event_types)
+        self.assertIn("updated", event_types)
+        self.assertIn("deleted", event_types)
+
+    def test_parental_group_update_rejects_invalid_devices_without_changes(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        rules = self.service.create_parental_rules(
+            actor,
+            device_keys=["projector"],
+            name="Noche",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        group_key = rules[0]["group_key"]
+        before_rules = self.db.list_parental_rules()
+        before_events = self.db.recent_parental_events()
+        before_router = set(self.router.mac_auth_entries)
+
+        with self.assertRaises(ValueError):
+            self.service.update_parental_group(
+                actor,
+                group_key,
+                name="Noche cambiada",
+                days=[6],
+                start_minute=14 * 60,
+                end_minute=20 * 60,
+                enabled=True,
+                device_keys=["projector", "no-existe"],
+                now=self.t0,
+            )
+        self.assertEqual(self.db.list_parental_rules(), before_rules)
+        self.assertEqual(self.db.recent_parental_events(), before_events)
+        self.assertEqual(self.router.mac_auth_entries, before_router)
+
+        with self.assertRaises(ValueError):
+            self.service.update_parental_group(
+                actor,
+                group_key,
+                name="Noche cambiada",
+                days=[6],
+                start_minute=14 * 60,
+                end_minute=20 * 60,
+                enabled=True,
+                device_keys=[],
+                now=self.t0,
+            )
+        self.assertEqual(self.db.list_parental_rules(), before_rules)
+        self.assertEqual(self.db.recent_parental_events(), before_events)
+
     def test_legacy_parental_rules_are_grouped_by_creation(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "legacy-parental.db"

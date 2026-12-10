@@ -2428,6 +2428,19 @@ class AutomationService:
         return f"{minute // 60:02d}:{minute % 60:02d}"
 
     @staticmethod
+    def _normalize_parental_device_keys(device_keys: Iterable[str]) -> list[str]:
+        if isinstance(device_keys, str):
+            candidates: Iterable[str] = [device_keys]
+        else:
+            candidates = device_keys
+        keys: list[str] = []
+        for raw_key in candidates:
+            key = str(raw_key or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        return keys
+
+    @staticmethod
     def _validate_parental_payload(
         *,
         device_key: str,
@@ -2577,55 +2590,47 @@ class AutomationService:
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         moment = ensure_utc(now or self.now_utc())
-        if isinstance(device_keys, str):
-            candidates: Iterable[str] = [device_keys]
-        else:
-            candidates = device_keys
-        keys: list[str] = []
-        for raw_key in candidates:
-            key = str(raw_key or "").strip()
-            if key and key not in keys:
-                keys.append(key)
+        keys = self._normalize_parental_device_keys(device_keys)
         if not keys:
             raise ValueError("Selecciona al menos un dispositivo.")
-        clean_name = ""
-        clean_days: list[int] = []
-        start = end = 0
-        for key in keys:
-            clean_name, clean_days, start, end = self._validate_parental_payload(
-                device_key=key,
-                name=name,
-                days=days,
-                start_minute=start_minute,
-                end_minute=end_minute,
-                devices=self.config.devices,
-            )
+        if any(key not in self.config.devices for key in keys):
+            raise ValueError("Selecciona un dispositivo válido.")
+        clean_name, clean_days, start, end = self._validate_parental_payload(
+            device_key=keys[0],
+            name=name,
+            days=days,
+            start_minute=start_minute,
+            end_minute=end_minute,
+            devices=self.config.devices,
+        )
         rule_ids: list[int] = []
         group_key = uuid4().hex
-        for key in keys:
-            rule_id = self.db.create_parental_rule(
-                device_key=key,
-                name=clean_name,
-                days=clean_days,
-                start_minute=start,
-                end_minute=end,
-                enabled=enabled,
-                group_key=group_key,
-                created_at=moment,
-            )
-            rule_ids.append(rule_id)
-            self.db.add_parental_event(
-                event_type="created",
-                rule_id=rule_id,
-                device_key=key,
-                actor_name=actor.name,
-                actor_ip=actor.ip,
-                actor_mac=actor.mac,
-                user_agent=actor.user_agent,
-                source=actor.source,
-                message=f"Regla '{clean_name}' creada.",
-                created_at=moment,
-            )
+        with self.db.transaction():
+            for key in keys:
+                rule_id = self.db.create_parental_rule(
+                    device_key=key,
+                    name=clean_name,
+                    days=clean_days,
+                    start_minute=start,
+                    end_minute=end,
+                    enabled=enabled,
+                    group_key=group_key,
+                    created_at=moment,
+                )
+                rule_ids.append(rule_id)
+            for key, rule_id in zip(keys, rule_ids):
+                self.db.add_parental_event(
+                    event_type="created",
+                    rule_id=rule_id,
+                    device_key=key,
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"Regla '{clean_name}' creada.",
+                    created_at=moment,
+                )
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         rules = []
@@ -2685,33 +2690,35 @@ class AutomationService:
             end_minute=end_minute,
             devices=self.config.devices,
         )
-        self.db.close_open_parental_sessions(
-            rule_id=rule_id,
-            ended_at=moment,
-            end_reason="rule_updated",
-        )
-        self.db.update_parental_rule(
-            rule_id,
-            device_key=device_key,
-            name=clean_name,
-            days=clean_days,
-            start_minute=start,
-            end_minute=end,
-            enabled=enabled,
-            updated_at=moment,
-        )
-        self.db.add_parental_event(
-            event_type="updated",
-            rule_id=rule_id,
-            device_key=device_key,
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            message=f"Regla '{clean_name}' actualizada.",
-            created_at=moment,
-        )
+        with self.db.transaction():
+            self.db.close_open_parental_sessions(
+                rule_id=rule_id,
+                ended_at=moment,
+                end_reason="rule_updated",
+            )
+            if not self.db.update_parental_rule(
+                rule_id,
+                device_key=device_key,
+                name=clean_name,
+                days=clean_days,
+                start_minute=start,
+                end_minute=end,
+                enabled=enabled,
+                updated_at=moment,
+            ):
+                raise ValueError("No se pudo actualizar la regla parental.")
+            self.db.add_parental_event(
+                event_type="updated",
+                rule_id=rule_id,
+                device_key=device_key,
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=f"Regla '{clean_name}' actualizada.",
+                created_at=moment,
+            )
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         updated = self._serialize_parental_rule(
@@ -2731,24 +2738,26 @@ class AutomationService:
         rule = self.db.get_parental_rule(rule_id)
         if not rule:
             raise ValueError("La regla parental no existe.")
-        self.db.close_open_parental_sessions(
-            rule_id=rule_id,
-            ended_at=moment,
-            end_reason="rule_deleted",
-        )
-        self.db.delete_parental_rule(rule_id)
-        self.db.add_parental_event(
-            event_type="deleted",
-            rule_id=rule_id,
-            device_key=rule["device_key"],
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            message=f"Regla '{rule['name']}' eliminada.",
-            created_at=moment,
-        )
+        with self.db.transaction():
+            self.db.close_open_parental_sessions(
+                rule_id=rule_id,
+                ended_at=moment,
+                end_reason="rule_deleted",
+            )
+            if not self.db.delete_parental_rule(rule_id):
+                raise ValueError("No se pudo eliminar la regla parental.")
+            self.db.add_parental_event(
+                event_type="deleted",
+                rule_id=rule_id,
+                device_key=rule["device_key"],
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=f"Regla '{rule['name']}' eliminada.",
+                created_at=moment,
+            )
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         return {
@@ -2774,63 +2783,135 @@ class AutomationService:
         start_minute: int,
         end_minute: int,
         enabled: bool,
+        device_keys: Iterable[str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
-        rules = self._get_parental_group_rules(group_key)
-        first_device_key = rules[0]["device_key"]
+        clean_group_key = str(group_key or "").strip()
+        rules = self._get_parental_group_rules(clean_group_key)
+        existing_by_device: dict[str, list[dict[str, Any]]] = {}
+        for rule in rules:
+            existing_by_device.setdefault(rule["device_key"], []).append(rule)
+        existing_keys = list(existing_by_device)
+        if device_keys is None:
+            target_keys = existing_keys
+            if any(key not in self.config.devices for key in target_keys):
+                raise ValueError("La regla incluye un dispositivo que ya no existe.")
+        else:
+            target_keys = self._normalize_parental_device_keys(device_keys)
+            if not target_keys:
+                raise ValueError("Selecciona al menos un dispositivo.")
+            if any(key not in self.config.devices for key in target_keys):
+                raise ValueError("Selecciona un dispositivo válido.")
         clean_name, clean_days, start, end = self._validate_parental_payload(
-            device_key=first_device_key,
+            device_key=target_keys[0],
             name=name,
             days=days,
             start_minute=start_minute,
             end_minute=end_minute,
             devices=self.config.devices,
         )
-        if any(rule["device_key"] not in self.config.devices for rule in rules):
-            raise ValueError("La regla incluye un dispositivo que ya no existe.")
-        rule_ids: list[int] = []
-        for rule in rules:
-            rule_id = int(rule["id"])
-            device_key = rule["device_key"]
-            self.db.close_open_parental_sessions(
-                rule_id=rule_id,
-                ended_at=moment,
-                end_reason="rule_updated",
-            )
-            self.db.update_parental_rule(
-                rule_id,
-                device_key=device_key,
-                name=clean_name,
-                days=clean_days,
-                start_minute=start,
-                end_minute=end,
-                enabled=enabled,
-                updated_at=moment,
-            )
-            self.db.add_parental_event(
-                event_type="updated",
-                rule_id=rule_id,
-                device_key=device_key,
-                actor_name=actor.name,
-                actor_ip=actor.ip,
-                actor_mac=actor.mac,
-                user_agent=actor.user_agent,
-                source=actor.source,
-                message=f"Regla '{clean_name}' actualizada.",
-                created_at=moment,
-            )
-            rule_ids.append(rule_id)
+        target_set = set(target_keys)
+        added_keys = [key for key in target_keys if key not in existing_by_device]
+        kept_rules = [
+            rule
+            for key, group_rules in existing_by_device.items()
+            if key in target_set
+            for rule in group_rules
+        ]
+        removed_rules = [
+            rule
+            for key, group_rules in existing_by_device.items()
+            if key not in target_set
+            for rule in group_rules
+        ]
+        with self.db.transaction():
+            for rule in kept_rules:
+                rule_id = int(rule["id"])
+                device_key = rule["device_key"]
+                self.db.close_open_parental_sessions(
+                    rule_id=rule_id,
+                    ended_at=moment,
+                    end_reason="rule_updated",
+                )
+                if not self.db.update_parental_rule(
+                    rule_id,
+                    device_key=device_key,
+                    name=clean_name,
+                    days=clean_days,
+                    start_minute=start,
+                    end_minute=end,
+                    enabled=enabled,
+                    updated_at=moment,
+                ):
+                    raise ValueError("No se pudo actualizar la regla parental.")
+                self.db.add_parental_event(
+                    event_type="updated",
+                    rule_id=rule_id,
+                    device_key=device_key,
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"Regla '{clean_name}' actualizada.",
+                    created_at=moment,
+                )
+            for rule in removed_rules:
+                rule_id = int(rule["id"])
+                device_key = rule["device_key"]
+                self.db.close_open_parental_sessions(
+                    rule_id=rule_id,
+                    ended_at=moment,
+                    end_reason="rule_updated",
+                )
+                if not self.db.delete_parental_rule(rule_id):
+                    raise ValueError("No se pudo actualizar la regla parental.")
+                self.db.add_parental_event(
+                    event_type="updated",
+                    rule_id=rule_id,
+                    device_key=device_key,
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"Regla '{clean_name}' actualizada: dispositivo retirado.",
+                    created_at=moment,
+                )
+            for device_key in added_keys:
+                rule_id = self.db.create_parental_rule(
+                    device_key=device_key,
+                    name=clean_name,
+                    days=clean_days,
+                    start_minute=start,
+                    end_minute=end,
+                    enabled=enabled,
+                    group_key=clean_group_key,
+                    created_at=moment,
+                )
+                self.db.add_parental_event(
+                    event_type="updated",
+                    rule_id=rule_id,
+                    device_key=device_key,
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"Regla '{clean_name}' actualizada: dispositivo agregado.",
+                    created_at=moment,
+                )
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         updated_rules = [
-            self._serialize_parental_rule(self.db.get_parental_rule(rule_id), moment)
-            for rule_id in rule_ids
+            self._serialize_parental_rule(rule, moment)
+            for rule in self.db.list_parental_rules_by_group(clean_group_key)
         ]
         for rule in updated_rules:
             rule["sync_error"] = sync_error
         return {
-            "group_key": group_key,
+            "group_key": clean_group_key,
             "rules": updated_rules,
             "count": len(updated_rules),
             "sync_error": sync_error,
@@ -2844,34 +2925,37 @@ class AutomationService:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
-        rules = self._get_parental_group_rules(group_key)
+        clean_group_key = str(group_key or "").strip()
+        rules = self._get_parental_group_rules(clean_group_key)
         deleted_ids: list[int] = []
-        for rule in rules:
-            rule_id = int(rule["id"])
-            self.db.close_open_parental_sessions(
-                rule_id=rule_id,
-                ended_at=moment,
-                end_reason="rule_deleted",
-            )
-            self.db.delete_parental_rule(rule_id)
-            self.db.add_parental_event(
-                event_type="deleted",
-                rule_id=rule_id,
-                device_key=rule["device_key"],
-                actor_name=actor.name,
-                actor_ip=actor.ip,
-                actor_mac=actor.mac,
-                user_agent=actor.user_agent,
-                source=actor.source,
-                message=f"Regla '{rule['name']}' eliminada.",
-                created_at=moment,
-            )
-            deleted_ids.append(rule_id)
+        with self.db.transaction():
+            for rule in rules:
+                rule_id = int(rule["id"])
+                self.db.close_open_parental_sessions(
+                    rule_id=rule_id,
+                    ended_at=moment,
+                    end_reason="rule_deleted",
+                )
+                if not self.db.delete_parental_rule(rule_id):
+                    raise ValueError("No se pudo eliminar la regla parental.")
+                self.db.add_parental_event(
+                    event_type="deleted",
+                    rule_id=rule_id,
+                    device_key=rule["device_key"],
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=f"Regla '{rule['name']}' eliminada.",
+                    created_at=moment,
+                )
+                deleted_ids.append(rule_id)
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         return {
             "ok": True,
-            "group_key": group_key,
+            "group_key": clean_group_key,
             "deleted_ids": deleted_ids,
             "count": len(deleted_ids),
             "message": "Regla eliminada.",
@@ -2888,11 +2972,123 @@ class AutomationService:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
-        rules = self._get_parental_group_rules(group_key)
+        clean_group_key = str(group_key or "").strip()
+        rules = self._get_parental_group_rules(clean_group_key)
         skip_date = self.local_now(moment).date().isoformat()
         rule_ids: list[int] = []
-        for rule in rules:
-            rule_id = int(rule["id"])
+        with self.db.transaction():
+            for rule in rules:
+                rule_id = int(rule["id"])
+                if skip:
+                    self.db.set_parental_skip(
+                        rule_id,
+                        skip_date,
+                        reason=reason,
+                        actor_name=actor.name,
+                        actor_ip=actor.ip,
+                        actor_mac=actor.mac,
+                        user_agent=actor.user_agent,
+                        source=actor.source,
+                        created_at=moment,
+                    )
+                else:
+                    self.db.remove_parental_skip(rule_id, skip_date)
+                self.db.add_parental_event(
+                    event_type="skipped" if skip else "unskipped",
+                    rule_id=rule_id,
+                    device_key=rule["device_key"],
+                    actor_name=actor.name,
+                    actor_ip=actor.ip,
+                    actor_mac=actor.mac,
+                    user_agent=actor.user_agent,
+                    source=actor.source,
+                    message=(
+                        (reason + " · " if reason else "")
+                        + (
+                            f"Regla '{rule['name']}' omitida hoy."
+                            if skip
+                            else f"Regla '{rule['name']}' reactivada hoy."
+                        )
+                    ),
+                    created_at=moment,
+                )
+                rule_ids.append(rule_id)
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        updated_rules = [
+            self._serialize_parental_rule(self.db.get_parental_rule(rule_id), moment)
+            for rule_id in rule_ids
+        ]
+        for rule in updated_rules:
+            rule["sync_error"] = sync_error
+        return {
+            "group_key": clean_group_key,
+            "rules": updated_rules,
+            "count": len(updated_rules),
+            "sync_error": sync_error,
+        }
+
+    def set_parental_rule_enabled(
+        self,
+        actor: ActorContext,
+        rule_id: int,
+        enabled: bool,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        rule = self.db.get_parental_rule(rule_id)
+        if not rule:
+            raise ValueError("La regla parental no existe.")
+        with self.db.transaction():
+            if not enabled:
+                self.db.close_open_parental_sessions(
+                    rule_id=rule_id,
+                    ended_at=moment,
+                    end_reason="disabled",
+                )
+            if not self.db.set_parental_rule_enabled(
+                rule_id, enabled, updated_at=moment
+            ):
+                raise ValueError("No se pudo actualizar la regla parental.")
+            self.db.add_parental_event(
+                event_type="enabled" if enabled else "disabled",
+                rule_id=rule_id,
+                device_key=rule["device_key"],
+                actor_name=actor.name,
+                actor_ip=actor.ip,
+                actor_mac=actor.mac,
+                user_agent=actor.user_agent,
+                source=actor.source,
+                message=(
+                    f"Regla '{rule['name']}' "
+                    + ("habilitada." if enabled else "deshabilitada.")
+                ),
+                created_at=moment,
+            )
+        self._reset_parental_reconcile()
+        sync_error = self._apply_parental_safely(moment)
+        updated = self._serialize_parental_rule(
+            self.db.get_parental_rule(rule_id), moment
+        )
+        updated["sync_error"] = sync_error
+        return updated
+
+    def set_parental_skip(
+        self,
+        actor: ActorContext,
+        rule_id: int,
+        skip: bool,
+        *,
+        reason: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        moment = ensure_utc(now or self.now_utc())
+        rule = self.db.get_parental_rule(rule_id)
+        if not rule:
+            raise ValueError("La regla parental no existe.")
+        skip_date = self.local_now(moment).date().isoformat()
+        with self.db.transaction():
             if skip:
                 self.db.set_parental_skip(
                     rule_id,
@@ -2926,111 +3122,6 @@ class AutomationService:
                 ),
                 created_at=moment,
             )
-            rule_ids.append(rule_id)
-        self._reset_parental_reconcile()
-        sync_error = self._apply_parental_safely(moment)
-        updated_rules = [
-            self._serialize_parental_rule(self.db.get_parental_rule(rule_id), moment)
-            for rule_id in rule_ids
-        ]
-        for rule in updated_rules:
-            rule["sync_error"] = sync_error
-        return {
-            "group_key": group_key,
-            "rules": updated_rules,
-            "count": len(updated_rules),
-            "sync_error": sync_error,
-        }
-
-    def set_parental_rule_enabled(
-        self,
-        actor: ActorContext,
-        rule_id: int,
-        enabled: bool,
-        *,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        moment = ensure_utc(now or self.now_utc())
-        rule = self.db.get_parental_rule(rule_id)
-        if not rule:
-            raise ValueError("La regla parental no existe.")
-        if not enabled:
-            self.db.close_open_parental_sessions(
-                rule_id=rule_id,
-                ended_at=moment,
-                end_reason="disabled",
-            )
-        self.db.set_parental_rule_enabled(rule_id, enabled, updated_at=moment)
-        self.db.add_parental_event(
-            event_type="enabled" if enabled else "disabled",
-            rule_id=rule_id,
-            device_key=rule["device_key"],
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            message=(
-                f"Regla '{rule['name']}' "
-                + ("habilitada." if enabled else "deshabilitada.")
-            ),
-            created_at=moment,
-        )
-        self._reset_parental_reconcile()
-        sync_error = self._apply_parental_safely(moment)
-        updated = self._serialize_parental_rule(
-            self.db.get_parental_rule(rule_id), moment
-        )
-        updated["sync_error"] = sync_error
-        return updated
-
-    def set_parental_skip(
-        self,
-        actor: ActorContext,
-        rule_id: int,
-        skip: bool,
-        *,
-        reason: str | None = None,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        moment = ensure_utc(now or self.now_utc())
-        rule = self.db.get_parental_rule(rule_id)
-        if not rule:
-            raise ValueError("La regla parental no existe.")
-        skip_date = self.local_now(moment).date().isoformat()
-        if skip:
-            self.db.set_parental_skip(
-                rule_id,
-                skip_date,
-                reason=reason,
-                actor_name=actor.name,
-                actor_ip=actor.ip,
-                actor_mac=actor.mac,
-                user_agent=actor.user_agent,
-                source=actor.source,
-                created_at=moment,
-            )
-        else:
-            self.db.remove_parental_skip(rule_id, skip_date)
-        self.db.add_parental_event(
-            event_type="skipped" if skip else "unskipped",
-            rule_id=rule_id,
-            device_key=rule["device_key"],
-            actor_name=actor.name,
-            actor_ip=actor.ip,
-            actor_mac=actor.mac,
-            user_agent=actor.user_agent,
-            source=actor.source,
-            message=(
-                (reason + " · " if reason else "")
-                + (
-                    f"Regla '{rule['name']}' omitida hoy."
-                    if skip
-                    else f"Regla '{rule['name']}' reactivada hoy."
-                )
-            ),
-            created_at=moment,
-        )
         self._reset_parental_reconcile()
         sync_error = self._apply_parental_safely(moment)
         updated = self._serialize_parental_rule(

@@ -2533,12 +2533,12 @@ function openRuleDialog(ruleId = null, preselectedKeys = null, groupKey = null) 
     ? preselectedKeys
     : [];
   const locked = group
-    ? selected
+    ? []
     : rule
     ? [rule.device_key]
     : [];
   const hint = group
-    ? `Esta regla agrupa ${group.device_count} dispositivo(s). Los cambios de nombre, días, horario y estado se aplican a todos; las omisiones se gestionan por equipo en el desplegable.`
+    ? `Esta regla agrupa ${group.device_count} dispositivo(s). Puedes agregar o quitar dispositivos; el nombre, los días, el horario y el estado se aplican a todos. Las omisiones se gestionan por equipo en el desplegable.`
     : rule
     ? "Al editar, el dispositivo de la regla no se cambia. Para otro equipo, crea una regla nueva."
     : null;
@@ -2608,9 +2608,12 @@ async function submitRule(event) {
     end_minute: end,
     enabled: Boolean(document.getElementById("ruleEnabled")?.checked),
   };
-  if (!editingGroup) {
-    if (editing) payload.device_key = deviceKeys[0];
-    else payload.device_keys = deviceKeys;
+  if (editingGroup) {
+    payload.device_keys = deviceKeys;
+  } else if (editing) {
+    payload.device_key = deviceKeys[0];
+  } else {
+    payload.device_keys = deviceKeys;
   }
 
   const button = document.getElementById("saveRuleBtn");

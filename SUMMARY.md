@@ -143,7 +143,9 @@ reconciliaciones para evitar carreras entre scheduler y dashboard.
 `parental_rules` guarda dispositivo, `group_key`, días, minutos de inicio/fin y
 estado. Las reglas creadas para varios dispositivos comparten `group_key` y se
 editan/eliminan como una sola regla, aunque conserven una fila y una omisión
-independiente por equipo. `parental_skips` guarda las omisiones por fecha local.
+independiente por equipo. Al editar un grupo se pueden agregar o quitar
+dispositivos; las filas afectadas y sus eventos de auditoría se confirman en una
+sola transacción. `parental_skips` guarda las omisiones por fecha local.
 `process_parental`:
 
 - calcula reglas activas, incluyendo rangos nocturnos;

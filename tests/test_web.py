@@ -354,6 +354,59 @@ class WebApiTests(unittest.TestCase):
             self.client.get("/api/dashboard").get_json()["parental"]["rules"], []
         )
 
+    def test_parental_group_update_changes_device_membership(self):
+        created = self.client.post(
+            "/api/parental/rules",
+            json={
+                "actor": "Ana",
+                "device_keys": ["projector"],
+                "name": "Noche",
+                "days": [0, 1, 2, 3, 4, 5, 6],
+                "start_minute": 0,
+                "end_minute": 1440,
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.get_json())
+        group_key = created.get_json()["rules"][0]["group_key"]
+
+        updated = self.client.put(
+            f"/api/parental/groups/{group_key}",
+            json={
+                "actor": "Ana",
+                "name": "Noche",
+                "days": [0, 1, 2, 3, 4, 5, 6],
+                "start_minute": 0,
+                "end_minute": 1440,
+                "enabled": True,
+                "device_keys": ["projector", "tablet"],
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.get_json())
+        self.assertEqual(updated.get_json()["count"], 2)
+        self.assertEqual(
+            {rule["device_key"] for rule in updated.get_json()["rules"]},
+            {"projector", "tablet"},
+        )
+        dashboard = self.client.get("/api/dashboard").get_json()["parental"]
+        self.assertEqual(dashboard["groups"][0]["device_count"], 2)
+
+        rejected = self.client.put(
+            f"/api/parental/groups/{group_key}",
+            json={
+                "actor": "Ana",
+                "name": "Noche cambiada",
+                "days": [0, 1, 2, 3, 4, 5, 6],
+                "start_minute": 0,
+                "end_minute": 1440,
+                "enabled": True,
+                "device_keys": ["projector", "no-existe"],
+            },
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.get_json())
+        dashboard = self.client.get("/api/dashboard").get_json()["parental"]
+        self.assertEqual(dashboard["groups"][0]["device_count"], 2)
+        self.assertEqual(dashboard["groups"][0]["name"], "Noche")
+
 
 if __name__ == "__main__":
     unittest.main()

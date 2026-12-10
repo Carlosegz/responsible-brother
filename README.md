@@ -177,7 +177,8 @@ se guarda una sola regla agrupada, con una fila interna por dispositivo.
   reactiva automáticamente al día siguiente. Puedes omitir la regla completa
   desde su encabezado o solo un dispositivo dentro del desplegable.
 - Editar o eliminar una regla desde su encabezado afecta a todos sus
-  dispositivos.
+  dispositivos. Al editar una regla agrupada puedes agregar o quitar
+  dispositivos; la regla se mantiene como un solo grupo.
 - Registro de creación, edición, eliminación, omisión y reactivación.
 - Gráfico de minutos bloqueados por día y dispositivo (14 días).
 

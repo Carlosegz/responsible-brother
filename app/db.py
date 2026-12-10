@@ -190,6 +190,7 @@ class Database:
         if not self._memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._conn = sqlite3.connect(
             ":memory:" if self._memory else self.path,
             timeout=30.0,
@@ -206,12 +207,24 @@ class Database:
     @contextmanager
     def _connection(self):
         with self._lock:
+            if self._tx_depth:
+                yield self._conn
+                return
+            self._tx_depth = 1
             try:
                 yield self._conn
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
+            finally:
+                self._tx_depth = 0
+
+    @contextmanager
+    def transaction(self):
+        """Agrupa varias operaciones para confirmarlas o revertirlas juntas."""
+        with self._connection() as connection:
+            yield connection
 
     def close(self) -> None:
         with self._lock:

@@ -148,7 +148,8 @@ también requiere reinicio.
 - Todo desbloqueo debe verificar la **ausencia** de la MAC en 2.4 GHz y 5 GHz.
   Si el router no la confirma, se reintenta hasta 3 veces; si sigue apareciendo,
   se registra `unblock_error`, el bloqueo permanece activo y no se crea la
-  supresión. No reportes un desbloqueo como exitoso sin esa verificación.
+  supresión. La restauración del modo previo se hace solo después de la
+  verificación final. No reportes un desbloqueo como exitoso sin esa verificación.
 - No manipules MACs ajenas a las gestionadas por la app. El estado se guarda por
   banda en `mac_auth_band_state`; `mac_auth_managed_macs` se conserva como la
   unión plana para compatibilidad. El coordinador solo debe quitar las MACs que

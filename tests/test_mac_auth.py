@@ -200,9 +200,8 @@ class GhostRouter(PerBandFakeRouter):
         snapshot = super().get_mac_auth_snapshot(ssid_index, band=band)
         self.snapshot_calls[band] += 1
         if self.snapshot_calls[band] == self.ghost_call:
-            snapshot["deny_entries"] = sorted(
-                set(snapshot["deny_entries"]) | {self.mac}
-            )
+            self.entries[band].add(self.mac)
+            snapshot["deny_entries"] = sorted(self.entries[band])
         return snapshot
 
 
@@ -389,13 +388,13 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
                 {
                     "2.4G": {
                         "managed": [self.mac],
-                        "previous_mode": 1,
-                        "changed_mode": False,
+                        "previous_mode": 0,
+                        "changed_mode": True,
                     },
                     "5G": {
                         "managed": [self.mac],
-                        "previous_mode": 1,
-                        "changed_mode": False,
+                        "previous_mode": 0,
+                        "changed_mode": True,
                     },
                 }
             ),
@@ -404,6 +403,17 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
         try:
             with self.assertRaises(MacAuthVerificationError) as caught:
                 coordinator.reconcile([], reason="desbloqueo")
+            # El error no debe dejar la banda en Disable: sigue en Deny y la
+            # MAC fantasma vuelve a quedar bajo seguimiento.
+            self.assertEqual(router.modes, {"2.4G": 1, "5G": 1})
+            self.assertIn(self.mac, router.entries["2.4G"])
+            self.assertEqual(coordinator.managed_macs(), {self.mac})
+
+            result = coordinator.reconcile([], reason="reintento")
+            self.assertTrue(result["verified"])
+            self.assertEqual(router.entries, {"2.4G": set(), "5G": set()})
+            self.assertEqual(router.modes, {"2.4G": 0, "5G": 0})
+            self.assertEqual(coordinator.managed_macs(), set())
         finally:
             db.close()
 

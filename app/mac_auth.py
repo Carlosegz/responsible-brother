@@ -339,6 +339,7 @@ class MacAuthCoordinator:
             phase="verificando",
             band_state="final",
         )
+        final_errors: list[MacAuthVerificationError] = []
         for band in BANDS:
             label = BAND_LABELS[band]
             snapshot = self.router.get_mac_auth_snapshot(
@@ -352,15 +353,21 @@ class MacAuthCoordinator:
             should_be_absent = managed_before_by_band[band] - desired
             leftovers = should_be_absent & entries
             if leftovers:
-                raise MacAuthVerificationError(
-                    f"El router aún muestra MACs que debían quedar fuera de "
-                    f"la lista Deny en {label} después del desbloqueo: "
-                    f"{', '.join(sorted(leftovers))}.",
-                    band=band,
-                    remaining=leftovers,
-                    attempts=MAX_ATTEMPTS,
-                    operation="unblock",
+                # La MAC reapareció: vuelve a quedar bajo seguimiento para que
+                # el próximo chequeo pueda reintentar el desbloqueo.
+                bands[band]["managed"].update(leftovers)
+                final_errors.append(
+                    MacAuthVerificationError(
+                        f"El router aún muestra MACs que debían quedar fuera de "
+                        f"la lista Deny en {label} después del desbloqueo: "
+                        f"{', '.join(sorted(leftovers))}.",
+                        band=band,
+                        remaining=leftovers,
+                        attempts=MAX_ATTEMPTS,
+                        operation="unblock",
+                    )
                 )
+                continue
             if desired:
                 missing = desired - entries
                 if missing or mode != 1:
@@ -369,14 +376,17 @@ class MacAuthCoordinator:
                         if missing
                         else f"modo {mode} (se esperaba Deny)"
                     )
-                    raise MacAuthVerificationError(
-                        f"El router no confirmó el bloqueo en {label}: "
-                        f"{reason_text}.",
-                        band=band,
-                        remaining=missing,
-                        attempts=MAX_ATTEMPTS,
-                        operation="block",
+                    final_errors.append(
+                        MacAuthVerificationError(
+                            f"El router no confirmó el bloqueo en {label}: "
+                            f"{reason_text}.",
+                            band=band,
+                            remaining=missing,
+                            attempts=MAX_ATTEMPTS,
+                            operation="block",
+                        )
                     )
+                    continue
             result["bands"][band]["mode_after"] = mode
             result["bands"][band]["deny_after"] = sorted(entries)
             result["bands"][band]["verified"] = True
@@ -391,7 +401,22 @@ class MacAuthCoordinator:
                 band_state="verified",
             )
 
+        if final_errors:
+            self._save_band_state(
+                bands, desired, reason or "reconciliación", moment
+            )
+            raise final_errors[0]
+
         if not desired:
+            # La restauración del modo se hace solo después de la verificación
+            # final: si una MAC reaparece, la banda debe seguir en Deny.
+            for band in BANDS:
+                self._restore_previous_mode(
+                    band,
+                    bands[band],
+                    progress=progress,
+                    percent=88,
+                )
             bands = {band: _empty_band_state() for band in BANDS}
             self._clear_state(reason or "sin bloqueos", moment)
         else:
@@ -521,7 +546,7 @@ class MacAuthCoordinator:
                 progress=progress,
                 percent_start=percent_start,
                 percent_end=percent_end,
-                restore_mode=not desired,
+                restore_mode=False,
             )
 
         if desired:
@@ -535,12 +560,6 @@ class MacAuthCoordinator:
                 percent_end=percent_end,
             )
         else:
-            self._restore_previous_mode(
-                band,
-                state,
-                progress=progress,
-                percent=min(percent_end, 80),
-            )
             band_result["verified"] = True
 
         return band_result

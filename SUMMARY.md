@@ -60,7 +60,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
     desbloqueos que otra regla impediría;
   - misma información visible en la pantalla de acceso sin PIN, sin MAC ni IDs
     internos.
-- Pruebas unitarias y de API: **83/83 OK**.
+- Pruebas unitarias y de API: **87/87 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -225,7 +225,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 83/83 OK |
+| `python -m unittest discover -s tests -v` | 87/87 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Descubrimiento con sesión reemplazada | OK, reautentica solo y devuelve los equipos |
@@ -255,7 +255,7 @@ run.py                      Dashboard + scheduler
 app/config.py               Carga y validación inicial
 app/router.py               Cliente del portal, MAC Authentication y mapa de red
 app/db.py                   SQLite, migraciones, dispositivos y settings
-app/mac_auth.py             Coordinador de la lista Deny
+app/mac_auth.py             Coordinador de las listas Deny 2.4/5G
 app/service.py              Dispositivos, configuración, bloqueos, parental y MAC
 app/scheduler.py            Planificador
 app/web.py                  Flask, API y autenticación por PIN

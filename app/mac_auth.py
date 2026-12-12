@@ -144,17 +144,18 @@ class MacAuthCoordinator:
                     result[band] = state
                 return result
 
-        # Migración desde el estado plano anterior (solo 5G). Se asigna a ambas
-        # bandas para que un desbloqueo también limpie una MAC que haya quedado
-        # huérfana en 2.4 GHz.
+        # Migración desde el estado plano anterior (solo 5G). Las MACs se
+        # asignan a ambas bandas para limpiar posibles huérfanas, pero el modo
+        # previo solo pertenece a 5G: 2.4 GHz nunca fue gestionada por el código
+        # anterior y no se debe cambiar su modo por herencia.
         legacy_managed = _load_set(self.db.get_state(STATE_MANAGED))
         previous = _previous_mode(self.db.get_state(STATE_PREVIOUS_MODE))
         changed = self.db.get_state(STATE_CHANGED_MODE) == "1"
         return {
             band: {
                 "managed": set(legacy_managed),
-                "previous_mode": previous,
-                "changed_mode": changed,
+                "previous_mode": previous if band == "5G" else None,
+                "changed_mode": changed if band == "5G" else False,
             }
             for band in BANDS
         }
@@ -276,9 +277,10 @@ class MacAuthCoordinator:
                 LOGGER.warning("MAC inválida ignorada en reconciliación: %r", mac)
 
         bands = self._load_band_state()
-        managed_before = set().union(
-            *(state["managed"] for state in bands.values())
-        )
+        managed_before_by_band = {
+            band: set(bands[band]["managed"]) for band in BANDS
+        }
+        managed_before = set().union(*managed_before_by_band.values())
         result: dict[str, Any] = {
             "desired": sorted(desired),
             "managed_before": sorted(managed_before),
@@ -347,6 +349,18 @@ class MacAuthCoordinator:
                 normalize_mac(mac)
                 for mac in snapshot.get("deny_entries", [])
             }
+            should_be_absent = managed_before_by_band[band] - desired
+            leftovers = should_be_absent & entries
+            if leftovers:
+                raise MacAuthVerificationError(
+                    f"El router aún muestra MACs que debían quedar fuera de "
+                    f"la lista Deny en {label} después del desbloqueo: "
+                    f"{', '.join(sorted(leftovers))}.",
+                    band=band,
+                    remaining=leftovers,
+                    attempts=MAX_ATTEMPTS,
+                    operation="unblock",
+                )
             if desired:
                 missing = desired - entries
                 if missing or mode != 1:
@@ -363,24 +377,12 @@ class MacAuthCoordinator:
                         attempts=MAX_ATTEMPTS,
                         operation="block",
                     )
-            else:
-                leftovers = bands[band]["managed"] & entries
-                if leftovers:
-                    raise MacAuthVerificationError(
-                        f"El router aún muestra MACs gestionadas en {label} "
-                        f"después del desbloqueo: "
-                        f"{', '.join(sorted(leftovers))}.",
-                        band=band,
-                        remaining=leftovers,
-                        attempts=MAX_ATTEMPTS,
-                        operation="unblock",
-                    )
             result["bands"][band]["mode_after"] = mode
             result["bands"][band]["deny_after"] = sorted(entries)
             result["bands"][band]["verified"] = True
             self._notify(
                 progress,
-                min(90, end + 10),
+                84 if band == "2.4G" else 86,
                 f"Desbloqueo confirmado en {label}."
                 if not desired
                 else f"Bloqueo confirmado en {label}.",
@@ -519,6 +521,7 @@ class MacAuthCoordinator:
                 progress=progress,
                 percent_start=percent_start,
                 percent_end=percent_end,
+                restore_mode=not desired,
             )
 
         if desired:
@@ -603,6 +606,7 @@ class MacAuthCoordinator:
         progress: ProgressCallback | None,
         percent_start: int,
         percent_end: int,
+        restore_mode: bool,
     ) -> None:
         label = BAND_LABELS[band]
         remaining = set(targets)
@@ -632,6 +636,7 @@ class MacAuthCoordinator:
                         "ssid_index": self.ssid_index,
                         "band": band,
                     },
+                    restore_mode=restore_mode,
                 )
             except RouterError as exc:
                 LOGGER.warning(
@@ -715,6 +720,7 @@ class MacAuthCoordinator:
         label = BAND_LABELS[band]
         span = max(1, percent_end - percent_start)
         missing = set(desired)
+        last_mode = 0
         for attempt in range(1, MAX_ATTEMPTS + 1):
             base = percent_start + int(span * (attempt - 1) / MAX_ATTEMPTS)
             self._notify(
@@ -732,6 +738,7 @@ class MacAuthCoordinator:
                 self.ssid_index, band=band
             )
             mode = int(snapshot.get("mode", 0))
+            last_mode = mode
             entries = {
                 normalize_mac(mac)
                 for mac in snapshot.get("deny_entries", [])
@@ -789,10 +796,16 @@ class MacAuthCoordinator:
                         "Reintento de bloqueo en %s falló: %s", label, exc
                     )
 
+        if missing:
+            reason_text = (
+                f"MAC(s) faltante(s): {', '.join(sorted(missing))} "
+                f"(modo {last_mode})."
+            )
+        else:
+            reason_text = f"modo {last_mode} (se esperaba Deny)."
         raise MacAuthVerificationError(
             f"El router no confirmó el bloqueo en {label} después de "
-            f"{MAX_ATTEMPTS} intentos. MAC(s) faltante(s): "
-            f"{', '.join(sorted(missing))}.",
+            f"{MAX_ATTEMPTS} intentos. {reason_text}",
             band=band,
             remaining=missing,
             attempts=MAX_ATTEMPTS,

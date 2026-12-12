@@ -191,14 +191,14 @@ se guarda una sola regla agrupada, con una fila interna por dispositivo.
 - Registro de creación, edición, eliminación, omisión y reactivación.
 - Gráfico de minutos bloqueados por día y dispositivo (14 días).
 
-Las reglas se aplican mediante la misma lista Deny de MAC Authentication. El
-coordinador calcula la unión de:
+Las reglas se aplican mediante las listas Deny de MAC Authentication de ambas
+bandas. El coordinador calcula la unión de:
 
 - bloqueos automáticos/manuales activos;
 - dispositivos bloqueados por reglas parentales activas.
 
-Cuando ya no queda ninguna MAC gestionada, restaura el modo previo del router.
-La app no crea reglas en el Control Parental del router.
+Cuando ya no queda ninguna MAC gestionada, restaura el modo previo de cada banda
+del router. La app no crea reglas en el Control Parental del router.
 
 Si la hora de un desbloqueo programado coincide con una regla parental activa,
 la MAC permanece en Deny y la auditoría registra un evento **Desbloqueo denegado**
@@ -381,7 +381,7 @@ Cubren:
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **83/83 pruebas OK**.
+Actualmente son **87/87 pruebas OK**.
 
 Pruebas reales realizadas:
 

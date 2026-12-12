@@ -15,6 +15,7 @@ from app.db import Database
 from app.router import ClientInfo, NetworkDevice, RouterError
 from app.service import AutomationService
 from app.utils import normalize_mac
+from tests.test_mac_auth import PerBandFakeRouter
 
 
 _CONFIG = load_app_config()
@@ -77,7 +78,11 @@ class FakeRouter:
         return removed
 
     def release_mac_auth_blocks(
-        self, macs: list[str], state: dict | None = None
+        self,
+        macs: list[str],
+        state: dict | None = None,
+        *,
+        restore_mode: bool = True,
     ) -> list[str]:
         removed: list[str] = []
         for mac in macs:
@@ -220,6 +225,32 @@ class AutomationServiceTests(unittest.TestCase):
         blocked = self.service.check_cycle(now=next_day)
         self.assertEqual(blocked["action"], "blocked")
         self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_manual_unblock_clears_both_band_entries(self):
+        router = PerBandFakeRouter()
+        service = AutomationService(self.config, self.db, router)
+        actor = ActorContext(name="Ana", source="dashboard")
+
+        service.manual_block(
+            actor,
+            device_keys=["tablet"],
+            duration_minutes=30,
+            now=self.t0,
+        )
+        tablet = self.config.devices["tablet"].mac_normalized
+        self.assertEqual(router.entries["2.4G"], {tablet})
+        self.assertEqual(router.entries["5G"], {tablet})
+
+        result = service.unblock_for_day(
+            actor,
+            device_keys=["tablet"],
+            now=self.t0 + timedelta(minutes=5),
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(router.entries, {"2.4G": set(), "5G": set()})
+        self.assertEqual(router.modes, {"2.4G": 0, "5G": 0})
+        self.assertIsNone(self.db.get_active_block())
 
     def test_manual_skip_without_active_block_creates_event_and_suppression(self):
         actor = ActorContext(name="Luis", ip="192.168.1.60", source="script")

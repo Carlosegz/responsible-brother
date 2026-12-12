@@ -2312,7 +2312,7 @@ function renderUnblockJob(job) {
 }
 
 async function followUnblockJob(jobId) {
-  for (let attempt = 0; attempt < 240; attempt += 1) {
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
     const data = await apiFetch(`/api/unblock/jobs/${encodeURIComponent(jobId)}`);
     const job = data.job;
     renderUnblockJob(job);
@@ -2320,7 +2320,7 @@ async function followUnblockJob(jobId) {
     await wait(600);
   }
   throw new Error(
-    "El desbloqueo tardó demasiado. Revisa el estado del router antes de reintentar."
+    "El desbloqueo tardó más de 10 minutos. Revisa el estado del router antes de reintentar."
   );
 }
 

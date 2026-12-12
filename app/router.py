@@ -1105,8 +1105,14 @@ class RouterClient:
         self,
         macs: Iterable[str],
         state: dict[str, Any] | None = None,
+        *,
+        restore_mode: bool = True,
     ) -> list[str]:
         """Quita varias MACs de una banda manteniendo Deny hasta terminar.
+
+        Si ``restore_mode`` es falso, deja el modo Deny activo para no
+        desbloquear otras MACs que sigan en la lista. El coordinador lo usa en
+        desbloqueos parciales y restaura al final si corresponde.
 
         Si alguna eliminación no se confirma, deja el modo Deny activo para que
         las MACs restantes sigan bloqueadas y el coordinador pueda reintentar.
@@ -1162,10 +1168,11 @@ class RouterClient:
                 + ", ".join(sorted(failed))
             )
 
-        if changed_mode:
-            self.set_mac_auth_mode(previous_mode, ssid_index, band=band)
-        elif temporarily_deny:
-            self.set_mac_auth_mode(current_mode, ssid_index, band=band)
+        if restore_mode:
+            if changed_mode:
+                self.set_mac_auth_mode(previous_mode, ssid_index, band=band)
+            elif temporarily_deny:
+                self.set_mac_auth_mode(current_mode, ssid_index, band=band)
 
         for mac in removed:
             LOGGER.info(

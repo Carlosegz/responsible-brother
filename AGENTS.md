@@ -70,23 +70,24 @@ run.py -> app.bootstrap.build_context()
               -> RouterClient                 portal MitraStar
               -> AutomationService
                     -> Scheduler (hilo)       tick 30 s; chequeo según config
-                    -> MacAuthCoordinator     lista Deny única
+                    -> MacAuthCoordinator     listas Deny 2.4/5G
               -> Flask/waitress (:8080)
 ```
 
 - `app/service.py`: lógica de negocio (dispositivos, configuración interactiva,
   bloqueos, expiraciones, supresiones, parental, cambio de MAC, serialización).
   Es el punto de entrada para cambios de comportamiento.
-- `app/mac_auth.py`: **única fuente de verdad** de la lista Deny. Calcula la
+- `app/mac_auth.py`: **única fuente de verdad** de las listas Deny. Calcula la
   unión de MACs de bloqueos activos y reglas parentales activas, aplica solo
-  diferencias, conserva el modo previo y lo restaura al quedarse sin MACs.
+  diferencias en 2.4 GHz y 5 GHz, conserva el modo previo de cada banda y lo
+  restaura al quedarse sin MACs gestionadas.
 - `app/router.py`: cliente del portal (CGI), login, parsing de clientes/mapa de
   red/MAC Authentication y recuperación de sesión/TLS.
 - `app/db.py`: esquema, consultas y migraciones idempotentes en `init_schema()`.
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 83 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 87 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
@@ -152,6 +153,9 @@ también requiere reinicio.
   banda en `mac_auth_band_state`; `mac_auth_managed_macs` se conserva como la
   unión plana para compatibilidad. El coordinador solo debe quitar las MACs que
   gestionó y restaurar el modo previo de cada banda.
+- En un desbloqueo parcial (otras MACs siguen deseadas en la misma banda) no
+  restaures el modo: mantén Deny hasta que no queden MACs gestionadas. Restaurar
+  antes de tiempo puede dejar sin bloqueo efectivo a las MACs restantes.
 - El bloqueo manual es por dispositivo y **no exige que todos estén conectados**.
   El parámetro legado `require_both_connected=True` y `block_now.py` sin
   `--force` mantienen la validación antigua para el flujo del proyector.

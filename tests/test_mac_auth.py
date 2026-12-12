@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from app.db import Database
@@ -83,7 +84,11 @@ class FakeRouter:
         return removed
 
     def release_mac_auth_blocks(
-        self, macs: list[str], state: dict | None = None
+        self,
+        macs: list[str],
+        state: dict | None = None,
+        *,
+        restore_mode: bool = True,
     ) -> list[str]:
         removed: list[str] = []
         for mac in macs:
@@ -157,7 +162,11 @@ class PerBandFakeRouter:
         return normalize_mac(mac) in self.release_mac_auth_blocks([mac], state)
 
     def release_mac_auth_blocks(
-        self, macs: list[str], state: dict | None = None
+        self,
+        macs: list[str],
+        state: dict | None = None,
+        *,
+        restore_mode: bool = True,
     ) -> list[str]:
         state = state or {}
         band = state.get("band", "5G")
@@ -171,9 +180,30 @@ class PerBandFakeRouter:
             if normalized in self.entries[band]:
                 self.entries[band].discard(normalized)
                 removed.append(normalized)
-        if state.get("changed_mode"):
+        if restore_mode and state.get("changed_mode"):
             self.modes[band] = int(state.get("previous_mode", 0))
         return removed
+
+
+class GhostRouter(PerBandFakeRouter):
+    """Simula una MAC que reaparece justo en la verificación final."""
+
+    def __init__(self, mac: str, ghost_call: int = 3):
+        super().__init__()
+        self.mac = normalize_mac(mac)
+        self.ghost_call = ghost_call
+        self.snapshot_calls = {"2.4G": 0, "5G": 0}
+
+    def get_mac_auth_snapshot(
+        self, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
+        snapshot = super().get_mac_auth_snapshot(ssid_index, band=band)
+        self.snapshot_calls[band] += 1
+        if self.snapshot_calls[band] == self.ghost_call:
+            snapshot["deny_entries"] = sorted(
+                set(snapshot["deny_entries"]) | {self.mac}
+            )
+        return snapshot
 
 
 class MacAuthCoordinatorTests(unittest.TestCase):
@@ -295,20 +325,92 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.router.entries["2.4G"], set())
 
     def test_legacy_flat_state_is_cleared_from_both_bands(self):
-        self.db.set_state(
-            "mac_auth_managed_macs", f'["{self.mac}"]'
-        )
+        foreign = "AA:BB:CC:DD:EE:99"
+        self.db.set_state("mac_auth_managed_macs", f'["{self.mac}"]')
         self.db.set_state("mac_auth_previous_mode", "0")
         self.db.set_state("mac_auth_changed_mode", "1")
-        self.router.entries["2.4G"].add(self.mac)
+        self.router.entries["2.4G"].update({self.mac, foreign})
         self.router.entries["5G"].add(self.mac)
         self.router.modes = {"2.4G": 1, "5G": 1}
 
-        self.coordinator.reconcile([], reason="desbloqueo legado")
+        result = self.coordinator.reconcile([], reason="desbloqueo legado")
 
+        # La MAC gestionada se limpia en ambas bandas, pero 2.4 GHz conserva su
+        # modo Deny y sus MACs ajenas porque el estado legado era solo de 5G.
+        self.assertEqual(self.router.entries["2.4G"], {foreign})
+        self.assertEqual(self.router.entries["5G"], set())
+        self.assertEqual(self.router.modes["2.4G"], 1)
+        self.assertEqual(self.router.modes["5G"], 0)
+        self.assertEqual(self.coordinator.managed_macs(), set())
+        self.assertTrue(result["verified"])
+
+    def test_partial_unblock_keeps_deny_for_remaining_mac(self):
+        second = "AA:BB:CC:DD:EE:02"
+        self.coordinator.reconcile([self.mac, second], reason="bloqueo")
+        self.router.remove_attempts = {"2.4G": 0, "5G": 0}
+
+        result = self.coordinator.reconcile(
+            [second], reason="desbloqueo parcial"
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.router.entries["2.4G"], {second})
+        self.assertEqual(self.router.entries["5G"], {second})
+        self.assertEqual(self.router.modes, {"2.4G": 1, "5G": 1})
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(self.router.remove_attempts, {"2.4G": 1, "5G": 1})
+
+        self.coordinator.reconcile([], reason="fin del bloqueo")
         self.assertEqual(self.router.entries, {"2.4G": set(), "5G": set()})
         self.assertEqual(self.router.modes, {"2.4G": 0, "5G": 0})
-        self.assertEqual(self.coordinator.managed_macs(), set())
+
+    def test_reconcile_reactivates_deny_for_remaining_mac(self):
+        second = "AA:BB:CC:DD:EE:02"
+        self.coordinator.reconcile([self.mac, second], reason="bloqueo")
+        # Simula un reinicio del router: modo Disable pero entradas conservadas.
+        self.router.modes = {"2.4G": 0, "5G": 0}
+
+        self.coordinator.reconcile([second], reason="reparar bloqueo")
+
+        self.assertEqual(self.router.entries["2.4G"], {second})
+        self.assertEqual(self.router.entries["5G"], {second})
+        self.assertEqual(self.router.modes, {"2.4G": 1, "5G": 1})
+
+    def test_final_verification_detects_a_reappearing_mac(self):
+        db = Database(":memory:")
+        db.init_schema()
+        router = GhostRouter(self.mac, ghost_call=3)
+        router.entries["2.4G"].add(self.mac)
+        router.entries["5G"].add(self.mac)
+        router.modes = {"2.4G": 1, "5G": 1}
+        db.set_state(
+            "mac_auth_band_state",
+            json.dumps(
+                {
+                    "2.4G": {
+                        "managed": [self.mac],
+                        "previous_mode": 1,
+                        "changed_mode": False,
+                    },
+                    "5G": {
+                        "managed": [self.mac],
+                        "previous_mode": 1,
+                        "changed_mode": False,
+                    },
+                }
+            ),
+        )
+        coordinator = MacAuthCoordinator(router, db)
+        try:
+            with self.assertRaises(MacAuthVerificationError) as caught:
+                coordinator.reconcile([], reason="desbloqueo")
+        finally:
+            db.close()
+
+        self.assertEqual(caught.exception.operation, "unblock")
+        self.assertEqual(caught.exception.band, "2.4G")
+        self.assertEqual(caught.exception.remaining, (self.mac,))
+        self.assertIn("después del desbloqueo", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -272,6 +272,8 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
     def test_block_and_unblock_apply_to_both_bands(self):
         block_result = self.coordinator.reconcile([self.mac], reason="bloqueo")
         self.assertTrue(block_result["mode_changed"])
+        self.assertTrue(block_result["bands"]["2.4G"]["mode_changed"])
+        self.assertTrue(block_result["bands"]["5G"]["mode_changed"])
         self.assertEqual(self.router.entries["2.4G"], {self.mac})
         self.assertEqual(self.router.entries["5G"], {self.mac})
         self.assertEqual(self.router.modes, {"2.4G": 1, "5G": 1})
@@ -282,6 +284,8 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["mode_after"], 0)
         self.assertEqual(result["bands"]["2.4G"]["mode_after"], 0)
         self.assertEqual(result["bands"]["5G"]["mode_after"], 0)
+        self.assertTrue(result["bands"]["2.4G"]["mode_changed"])
+        self.assertTrue(result["bands"]["5G"]["mode_changed"])
         self.assertEqual(self.router.entries, {"2.4G": set(), "5G": set()})
         self.assertEqual(self.router.modes, {"2.4G": 0, "5G": 0})
         self.assertEqual(self.coordinator.managed_macs(), set())

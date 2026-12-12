@@ -452,6 +452,11 @@ class MacAuthCoordinator:
             )
 
         reference = result["bands"]["5G"]
+        for band in BANDS:
+            item = result["bands"][band]
+            item["mode_changed"] = item.get("mode_before") != item.get(
+                "mode_after"
+            )
         result.update(
             {
                 "mode_before": result["bands"]["2.4G"]["mode_before"],

@@ -10,7 +10,7 @@ Plataforma local de gestión de pantallas para el router MitraStar:
   están conectados y levantarlo en cuanto la tablet se desconecta;
 - editar o programar el fin de cada bloqueo activo;
 - gestionar reglas parentales propias para uno o varios dispositivos;
-- detectar manualmente la nueva MAC de cualquier dispositivo;
+- detectar manual o automáticamente la nueva MAC de cualquier dispositivo;
 - configurar automatización, tiempos, objetivo, monitoreados, zona horaria,
   SSID y conexión al router desde la web y aplicar los cambios en caliente;
 - consultar sin PIN los dispositivos bloqueados y la agenda de bloqueos y
@@ -46,11 +46,13 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
   - rangos que cruzan medianoche;
   - habilitar/deshabilitar;
   - omitir solo por hoy y reactivar.
-- Detección manual de nueva MAC para cualquier dispositivo:
+- Detección manual o automática de nueva MAC para cualquier dispositivo:
   - consulta el mapa de red del router;
-  - busca nombres parecidos al dispositivo o que contengan `ipad`;
-  - confirma la MAC manualmente;
-  - guarda la MAC vigente y el historial en SQLite.
+  - busca nombres parecidos al dispositivo o que contengan `ipad` o `johan`;
+  - confirma la MAC manualmente o la actualiza sola para la tablet;
+  - exige un único candidato conectado para el cambio automático;
+  - guarda la MAC vigente y el historial en SQLite;
+  - reaplica bloqueos y reglas parentales con la MAC nueva.
 - Estadísticas:
   - cambios de MAC, promedio de días y gráfico mensual;
   - minutos bloqueados por día y dispositivo;
@@ -62,7 +64,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
     desbloqueos que otra regla impediría;
   - misma información visible en la pantalla de acceso sin PIN, sin MAC ni IDs
     internos.
-- Pruebas unitarias y de API: **93/93 OK**.
+- Pruebas unitarias y de API: **100/100 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -180,9 +182,15 @@ nombre, IP y MAC. El dashboard:
 
 1. permite elegir cualquier dispositivo registrado;
 2. consulta su estado real;
-3. si está desconectado, busca nombres parecidos o con `ipad`;
+3. si está desconectado, busca nombres parecidos o con `ipad`/`johan`;
 4. muestra candidatos y permite abrir otros dispositivos;
 5. confirma la nueva MAC manualmente.
+
+Durante `check_cycle`, si la automatización está habilitada y no es dry-run,
+`_sync_tablet_mac()` intenta actualizar sola la tablet cuando su MAC actual no
+está conectada y hay exactamente un equipo conectado en el mapa de red cuyo
+nombre contenga `ipad` o `johan`. Registra el cambio con actor `sistema`,
+trigger `auto` y fuente `scheduler`. Si hay varios candidatos, omite el cambio.
 
 La MAC vigente se guarda en `devices`; `config.yaml` queda como respaldo inicial.
 `mac_changes` guarda el historial. Las reglas parentales y los bloqueos activos
@@ -232,7 +240,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 93/93 OK |
+| `python -m unittest discover -s tests -v` | 100/100 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Descubrimiento con sesión reemplazada | OK, reautentica solo y devuelve los equipos |

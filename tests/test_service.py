@@ -715,6 +715,151 @@ class AutomationServiceTests(unittest.TestCase):
             status["devices"]["tablet"]["mac"], "AA:BB:CC:DD:EE:03"
         )
 
+    def test_check_cycle_auto_updates_tablet_mac_from_connected_match(self):
+        new_mac = "AA:BB:CC:DD:EE:20"
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+            ClientInfo(new_mac, "192.168.1.50", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", new_mac),
+        ]
+
+        result = self.service.check_cycle(now=self.t0)
+
+        self.assertEqual(
+            self.service.config.devices["tablet"].mac_normalized, new_mac
+        )
+        changes = self.db.recent_mac_changes()
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["old_mac"], TABLET)
+        self.assertEqual(changes[0]["new_mac"], new_mac)
+        self.assertEqual(changes[0]["detected_name"], "iPad de Johan")
+        self.assertEqual(changes[0]["source"], "scheduler")
+        self.assertIn("ipad de johan", changes[0]["reason"].lower())
+
+        events = [
+            event
+            for event in self.db.recent_events()
+            if event["event_type"] == "mac_change"
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["trigger"], "auto")
+        self.assertEqual(events[0]["actor_name"], "sistema")
+        self.assertEqual(events[0]["source"], "scheduler")
+        self.assertEqual(result["action"], "blocked")
+        status = self.service.get_status(now=self.t0)
+        self.assertTrue(status["devices"]["tablet"]["connected"])
+
+    def test_check_cycle_does_not_auto_update_current_connected_tablet(self):
+        new_mac = "AA:BB:CC:DD:EE:21"
+        self.router.clients = both_devices() + [
+            ClientInfo(new_mac, "192.168.1.50", "5G", True)
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", new_mac),
+        ]
+
+        result = self.service.check_cycle(now=self.t0)
+
+        self.assertEqual(self.service.config.devices["tablet"].mac_normalized, TABLET)
+        self.assertEqual(self.db.recent_mac_changes(), [])
+        self.assertEqual(result["action"], "blocked")
+
+    def test_check_cycle_ignores_disconnected_keyword_device(self):
+        new_mac = "AA:BB:CC:DD:EE:22"
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", new_mac),
+        ]
+
+        result = self.service.check_cycle(now=self.t0)
+
+        self.assertEqual(self.service.config.devices["tablet"].mac_normalized, TABLET)
+        self.assertEqual(self.db.recent_mac_changes(), [])
+        self.assertEqual(result["action"], "not_both_connected")
+
+    def test_check_cycle_skips_ambiguous_keyword_devices(self):
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+            ClientInfo("AA:BB:CC:DD:EE:23", "192.168.1.50", "5G", True),
+            ClientInfo("AA:BB:CC:DD:EE:24", "192.168.1.51", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", "AA:BB:CC:DD:EE:23"),
+            NetworkDevice("Johan TV", "192.168.1.51", "AA:BB:CC:DD:EE:24"),
+        ]
+
+        result = self.service.check_cycle(now=self.t0)
+
+        self.assertEqual(self.service.config.devices["tablet"].mac_normalized, TABLET)
+        self.assertEqual(self.db.recent_mac_changes(), [])
+        self.assertEqual(result["action"], "not_both_connected")
+
+    def test_check_cycle_dry_run_does_not_auto_update_mac(self):
+        new_mac = "AA:BB:CC:DD:EE:25"
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+            ClientInfo(new_mac, "192.168.1.50", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", new_mac),
+        ]
+
+        self.service.check_cycle(now=self.t0, dry_run=True)
+
+        self.assertEqual(self.service.config.devices["tablet"].mac_normalized, TABLET)
+        self.assertEqual(self.db.recent_mac_changes(), [])
+
+    def test_manual_mac_candidates_match_johan_keyword(self):
+        new_mac = "AA:BB:CC:DD:EE:26"
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("Tablet de Johan", "192.168.1.50", new_mac),
+        ]
+
+        found = self.service.find_mac_candidates("tablet", now=self.t0)
+
+        self.assertEqual(
+            [candidate["mac"] for candidate in found["candidates"]],
+            [new_mac],
+        )
+
+    def test_check_cycle_auto_update_reapplies_active_parental_rule(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.create_parental_rule(
+            actor,
+            device_key="tablet",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=16 * 60,
+            now=self.t0,
+        )
+        self.assertIn(TABLET, self.router.mac_auth_entries)
+
+        new_mac = "AA:BB:CC:DD:EE:27"
+        self.router.clients = [
+            ClientInfo(PROJECTOR, "192.168.1.15", "5G", True),
+            ClientInfo(new_mac, "192.168.1.50", "5G", True),
+        ]
+        self.router.network_devices = [
+            NetworkDevice("iPad de Johan", "192.168.1.50", new_mac),
+        ]
+
+        result = self.service.check_cycle(now=self.t0)
+
+        self.assertEqual(
+            self.service.config.devices["tablet"].mac_normalized, new_mac
+        )
+        self.assertIn(new_mac, self.router.mac_auth_entries)
+        self.assertNotIn(TABLET, self.router.mac_auth_entries)
+        self.assertEqual(result["action"], "blocked")
+
     # ------------------------------------------------------------------
     # Reglas parentales
     # ------------------------------------------------------------------

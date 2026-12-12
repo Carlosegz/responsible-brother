@@ -13,8 +13,9 @@ desde un dashboard, usando el router MitraStar como mecanismo de bloqueo. Incluy
 - **Programación del desbloqueo** de cada bloqueo activo.
 - **Control parental propio**, con reglas para uno o varios dispositivos, días,
   horario, slider, “omitir hoy”, registro y gráfico de minutos bloqueados.
-- **Detección manual de una MAC nueva** para cualquier dispositivo, con
-  historial, número de cambios y promedio de días.
+- **Detección manual o automática de una MAC nueva** para cualquier dispositivo,
+  con historial, número de cambios y promedio de días. La tablet se actualiza
+  sola cuando aparece conectada con un nombre que contenga `ipad` o `johan`.
 - **Configuración interactiva** desde la web: automatización, tiempos, zona
   horaria, objetivo, monitoreados, SSID y conexión al router se aplican en
   caliente.
@@ -223,10 +224,22 @@ elegirlo y:
 1. Pulsar **Buscar MAC en el router**.
 2. La app consulta el mapa de red del router
    (`network_map_draw.cgi`) y busca equipos cuyo nombre se parezca al del
-   dispositivo o contenga `ipad` (sin distinguir mayúsculas).
+   dispositivo o contenga `ipad` o `johan` (sin distinguir mayúsculas).
 3. Muestra los candidatos con nombre, IP y MAC. También permite abrir otros
    dispositivos detectados si el nombre no coincide.
 4. Confirmar manualmente la nueva MAC con nombre de actor.
+
+Además, durante cada chequeo automático (si la automatización está habilitada y
+no es dry-run) la app intenta actualizar sola la MAC de la tablet (`tablet`):
+
+- solo actúa si la MAC actual de la tablet **no** está conectada;
+- busca en el mapa de red equipos conectados cuyo nombre contenga `ipad` o
+  `johan` (sin distinguir mayúsculas);
+- exige **exactamente un** candidato. Si hay varios, no cambia nada para evitar
+  reasignar la tablet al equipo equivocado;
+- registra el cambio con actor `sistema`, trigger `auto` y fuente `scheduler`;
+- reaplica de inmediato los bloqueos activos y las reglas parentales de la
+  tablet con la MAC nueva.
 
 La MAC vigente se guarda en la tabla `devices` de **SQLite**, no se reescribe
 `config.yaml`. El valor inicial de `config.yaml` queda como respaldo. El cambio
@@ -312,7 +325,8 @@ dispositivos bloqueados y la agenda de hoy. El endpoint público
 - MAC actual, valor inicial de `config.yaml` y estado de conexión.
 - Estadísticas de cambios de MAC y gráfico mensual.
 - Búsqueda manual en el mapa de red y confirmación de la nueva MAC.
-- Historial de cambios.
+- Actualización automática de la tablet al detectar `ipad` o `johan`.
+- Historial de cambios, incluidos los automáticos.
 
 ### Configuración
 
@@ -382,14 +396,15 @@ Cubren:
   bloqueo;
 - registro, descubrimiento, edición y borrado protegido de dispositivos;
 - persistencia y aplicación de la configuración interactiva;
-- cambio de MAC y estadísticas de historial para cualquier dispositivo;
+- cambio de MAC manual y automático de la tablet, con estadísticas de historial,
+  reaplicación de bloqueos/reglas y protección ante candidatos ambiguos;
 - estado de dispositivos bloqueados y agenda de bloqueos/desbloqueos del día,
   incluyendo reglas que cruzan medianoche;
 - lectura tolerante al cierre TLS, sesión reemplazada y parseo del modo de MAC
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **93/93 pruebas OK**.
+Actualmente son **100/100 pruebas OK**.
 
 Pruebas reales realizadas:
 

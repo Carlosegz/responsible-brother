@@ -36,6 +36,10 @@ SETTINGS_KEYS = (
     "router_timeout_seconds",
 )
 
+# Nombres del mapa de red que identifican a la tablet cuando cambia de MAC.
+MAC_CHANGE_KEYWORDS = ("ipad", "johan")
+AUTO_MAC_DEVICE_KEY = "tablet"
+
 RESTART_REQUIRED_SETTINGS = (
     "web_host",
     "web_port",
@@ -1607,20 +1611,6 @@ class AutomationService:
             self._set_last_check(result)
             return result.to_dict()
 
-        target_mac = self.config.target.mac_normalized
-        active_blocks = self.db.get_active_blocks()
-        active_target = next(
-            (
-                block
-                for block in active_blocks
-                if normalize_mac(block["mac"]) == target_mac
-            ),
-            None,
-        )
-        suppression = self.db.get_active_suppression(
-            moment, device_key=self.config.target_device
-        )
-
         try:
             clients = self.router.get_clients()
         except RouterError as exc:
@@ -1634,6 +1624,22 @@ class AutomationService:
             )
             self._set_last_check(result)
             return result.to_dict()
+
+        self._sync_tablet_mac(clients, moment=moment, dry_run=use_dry_run)
+
+        target_mac = self.config.target.mac_normalized
+        active_blocks = self.db.get_active_blocks()
+        active_target = next(
+            (
+                block
+                for block in active_blocks
+                if normalize_mac(block["mac"]) == target_mac
+            ),
+            None,
+        )
+        suppression = self.db.get_active_suppression(
+            moment, device_key=self.config.target_device
+        )
 
         devices, both_connected = self._build_device_states(clients)
         disconnected_monitored = self._disconnected_monitored_companions(
@@ -2441,6 +2447,126 @@ class AutomationService:
     # ------------------------------------------------------------------
     # Descubrimiento y cambio de MAC por dispositivo
     # ------------------------------------------------------------------
+    @staticmethod
+    def _matches_mac_change_keyword(name: str) -> bool:
+        lowered = (name or "").lower()
+        return any(keyword in lowered for keyword in MAC_CHANGE_KEYWORDS)
+
+    def _sync_tablet_mac(
+        self,
+        clients: list[Any],
+        *,
+        moment: datetime,
+        dry_run: bool,
+    ) -> Optional[dict[str, Any]]:
+        """Actualiza la MAC de la tablet al detectar su nuevo equipo conectado.
+
+        Solo actúa si la MAC actual de la tablet no está asociada y hay
+        exactamente un equipo conectado cuyo nombre contenga ``ipad`` o
+        ``johan``. Si hay varios candidatos no se cambia nada para evitar
+        reasignar la tablet al dispositivo equivocado.
+        """
+        device = self.config.devices.get(AUTO_MAC_DEVICE_KEY)
+        if device is None:
+            return None
+        current_mac = device.mac_normalized
+        connected_macs: set[str] = set()
+        for client in clients:
+            if not getattr(client, "associated", False):
+                continue
+            try:
+                connected_macs.add(normalize_mac(client.mac))
+            except ValueError:
+                continue
+        if current_mac in connected_macs:
+            return None
+
+        try:
+            network_devices = self.router.get_network_devices()
+        except RouterError as exc:
+            LOGGER.warning(
+                "No se pudo consultar el mapa de red para el cambio automático "
+                "de MAC de la tablet: %s",
+                exc,
+            )
+            return None
+
+        candidates: list[Any] = []
+        for found in network_devices:
+            try:
+                found_mac = normalize_mac(found.mac)
+            except ValueError:
+                continue
+            if found_mac not in connected_macs or found_mac == current_mac:
+                continue
+            if not self._matches_mac_change_keyword(found.name):
+                continue
+            duplicate = self.db.get_device_by_mac(found_mac)
+            if duplicate and duplicate["device_key"] != AUTO_MAC_DEVICE_KEY:
+                LOGGER.warning(
+                    "Detección automática de MAC: el equipo '%s' (%s) ya está "
+                    "registrado como %s; se omite.",
+                    found.name,
+                    found_mac,
+                    duplicate["name"],
+                )
+                continue
+            candidates.append(found)
+
+        if not candidates:
+            return None
+        if len(candidates) > 1:
+            LOGGER.warning(
+                "Detección automática de MAC: hay varios equipos conectados que "
+                "coinciden (%s); no se cambia la MAC de la tablet.",
+                ", ".join(f"{item.name} ({item.mac})" for item in candidates),
+            )
+            return None
+
+        candidate = candidates[0]
+        if dry_run:
+            LOGGER.info(
+                "Dry-run: se actualizaría la MAC de la tablet de %s a %s (%s).",
+                current_mac,
+                normalize_mac(candidate.mac),
+                candidate.name,
+            )
+            return None
+
+        actor = ActorContext(name="sistema", source="scheduler")
+        try:
+            result = self.update_device_mac(
+                actor,
+                device_key=AUTO_MAC_DEVICE_KEY,
+                new_mac=candidate.mac,
+                detected_name=candidate.name,
+                detected_ip=candidate.ip,
+                reason=f"Detección automática por nombre '{candidate.name}'",
+                trigger="auto",
+                now=moment,
+            )
+        except Exception:
+            LOGGER.exception(
+                "No se pudo actualizar automáticamente la MAC de la tablet a %s.",
+                candidate.mac,
+            )
+            return None
+
+        if result.get("sync_error"):
+            LOGGER.warning(
+                "MAC de la tablet actualizada automáticamente, pero el router "
+                "no se sincronizó: %s",
+                result["sync_error"],
+            )
+        else:
+            LOGGER.info(
+                "MAC de la tablet actualizada automáticamente de %s a %s (%s).",
+                current_mac,
+                result["new_mac"],
+                candidate.name,
+            )
+        return result
+
     def _default_device_key(self, preferred: str = "tablet") -> str:
         if preferred in self.config.devices:
             return preferred
@@ -2482,7 +2608,7 @@ class AutomationService:
         network_devices = self.router.get_network_devices()
         for found in network_devices:
             lower_name = found.name.lower()
-            matches = "ipad" in lower_name or any(
+            matches = self._matches_mac_change_keyword(found.name) or any(
                 token in lower_name for token in tokens
             )
             item = {
@@ -2507,6 +2633,7 @@ class AutomationService:
         detected_name: str | None = None,
         detected_ip: str | None = None,
         reason: str | None = None,
+        trigger: str = "manual",
         now: datetime | None = None,
     ) -> dict[str, Any]:
         moment = ensure_utc(now or self.now_utc())
@@ -2581,7 +2708,7 @@ class AutomationService:
             event_type="mac_change",
             mac=normalized,
             device_name=current.name,
-            trigger="manual",
+            trigger=trigger,
             actor_name=actor.name,
             actor_ip=actor.ip,
             actor_mac=actor.mac,

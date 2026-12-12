@@ -24,8 +24,10 @@ Funciones actuales:
 - Supresión temporal **por dispositivo** y auditoría de actores.
 - Reglas parentales propias, incluyendo creación rápida para varios dispositivos
   a la vez, días/horario, rangos nocturnos, `24:00`, omitir hoy y estadísticas.
-- Actualización manual de la MAC de cualquier dispositivo, con candidatos por
-  nombre, historial y estadísticas.
+- Actualización manual o automática de la MAC de cualquier dispositivo, con
+  candidatos por nombre, historial y estadísticas. La tablet se actualiza sola
+  durante el chequeo si aparece conectada con un nombre que contenga `ipad` o
+  `johan`.
 - Configuración interactiva desde la web: automatización, tiempos, zona horaria,
   objetivo, monitoreados y conexión al router se aplican en caliente.
 - Dashboard con PIN en cinco pestañas: Resumen, Dispositivos, Control parental,
@@ -90,7 +92,7 @@ run.py -> app.bootstrap.build_context()
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 93 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 100 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
@@ -167,6 +169,12 @@ también requiere reinicio.
   (creados por la regla de objetivo + monitoreados). Nunca debe levantar un
   bloqueo manual, y al liberar una MAC debe conservar los demás bloqueos o
   reglas parentales activas.
+- La actualización automática de MAC de la tablet ocurre en `check_cycle` antes
+  de calcular los estados. Solo aplica a la clave `tablet`, solo si su MAC actual
+  no está conectada, solo con **un único** candidato conectado cuyo nombre
+  contenga `ipad` o `johan`, y nunca en dry-run. Debe usar
+  `update_device_mac(..., trigger="auto")` para conservar el historial y
+  reaplicar bloqueos y reglas parentales.
 - Las supresiones (`suppressions.device_key`) pausan solo el dispositivo
   seleccionado. Las filas antiguas con `device_key NULL` se interpretan como
   pausa global.

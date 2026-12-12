@@ -111,6 +111,7 @@ const ACTOR_SOURCE_LABELS = {
   dashboard: "Dashboard",
   script: "Script",
   cli: "CLI",
+  scheduler: "Sistema",
 };
 
 const ACTOR_FIELDS = [
@@ -1560,7 +1561,7 @@ function renderMacManagement(data) {
     setText("macDetectTitle", "Buscar MAC nueva");
     setText(
       "macDetectText",
-      "Consulta el mapa de red del router y muestra equipos cuyo nombre coincida con el dispositivo o contenga “ipad”."
+      "Consulta el mapa de red del router y muestra equipos cuyo nombre coincida con el dispositivo o contenga “ipad” o “johan”."
     );
   }
 

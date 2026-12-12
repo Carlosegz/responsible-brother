@@ -270,13 +270,18 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
         self.db.close()
 
     def test_block_and_unblock_apply_to_both_bands(self):
-        self.coordinator.reconcile([self.mac], reason="bloqueo")
+        block_result = self.coordinator.reconcile([self.mac], reason="bloqueo")
+        self.assertTrue(block_result["mode_changed"])
         self.assertEqual(self.router.entries["2.4G"], {self.mac})
         self.assertEqual(self.router.entries["5G"], {self.mac})
         self.assertEqual(self.router.modes, {"2.4G": 1, "5G": 1})
 
         result = self.coordinator.reconcile([], reason="desbloqueo")
         self.assertTrue(result["verified"])
+        self.assertTrue(result["mode_changed"])
+        self.assertEqual(result["mode_after"], 0)
+        self.assertEqual(result["bands"]["2.4G"]["mode_after"], 0)
+        self.assertEqual(result["bands"]["5G"]["mode_after"], 0)
         self.assertEqual(self.router.entries, {"2.4G": set(), "5G": set()})
         self.assertEqual(self.router.modes, {"2.4G": 0, "5G": 0})
         self.assertEqual(self.coordinator.managed_macs(), set())
@@ -400,17 +405,29 @@ class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
             ),
         )
         coordinator = MacAuthCoordinator(router, db)
+        events: list[dict] = []
         try:
             with self.assertRaises(MacAuthVerificationError) as caught:
-                coordinator.reconcile([], reason="desbloqueo")
+                coordinator.reconcile(
+                    [], reason="desbloqueo", progress=events.append
+                )
+            error_bands = {
+                event.get("band")
+                for event in events
+                if event.get("phase") == "error"
+                and event.get("band_state") == "error"
+            }
+            self.assertEqual(error_bands, {"2.4G", "5G"})
             # El error no debe dejar la banda en Disable: sigue en Deny y la
             # MAC fantasma vuelve a quedar bajo seguimiento.
             self.assertEqual(router.modes, {"2.4G": 1, "5G": 1})
             self.assertIn(self.mac, router.entries["2.4G"])
+            self.assertIn(self.mac, router.entries["5G"])
             self.assertEqual(coordinator.managed_macs(), {self.mac})
 
             result = coordinator.reconcile([], reason="reintento")
             self.assertTrue(result["verified"])
+            self.assertEqual(result["mode_after"], 0)
             self.assertEqual(router.entries, {"2.4G": set(), "5G": set()})
             self.assertEqual(router.modes, {"2.4G": 0, "5G": 0})
             self.assertEqual(coordinator.managed_macs(), set())

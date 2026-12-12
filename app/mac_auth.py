@@ -367,6 +367,17 @@ class MacAuthCoordinator:
                         operation="unblock",
                     )
                 )
+                self._notify(
+                    progress,
+                    88,
+                    f"El router aún muestra {', '.join(sorted(leftovers))} en "
+                    f"{label}; el desbloqueo no se confirmó.",
+                    phase="error",
+                    band=band,
+                    band_state="error",
+                    attempt=MAX_ATTEMPTS,
+                    total_attempts=MAX_ATTEMPTS,
+                )
                 continue
             if desired:
                 missing = desired - entries
@@ -385,6 +396,17 @@ class MacAuthCoordinator:
                             attempts=MAX_ATTEMPTS,
                             operation="block",
                         )
+                    )
+                    self._notify(
+                        progress,
+                        88,
+                        f"El router no confirmó el bloqueo en {label}: "
+                        f"{reason_text}.",
+                        phase="error",
+                        band=band,
+                        band_state="error",
+                        attempt=MAX_ATTEMPTS,
+                        total_attempts=MAX_ATTEMPTS,
                     )
                     continue
             result["bands"][band]["mode_after"] = mode
@@ -411,12 +433,14 @@ class MacAuthCoordinator:
             # La restauración del modo se hace solo después de la verificación
             # final: si una MAC reaparece, la banda debe seguir en Deny.
             for band in BANDS:
-                self._restore_previous_mode(
+                restored_mode = self._restore_previous_mode(
                     band,
                     bands[band],
                     progress=progress,
                     percent=88,
                 )
+                if restored_mode is not None:
+                    result["bands"][band]["mode_after"] = restored_mode
             bands = {band: _empty_band_state() for band in BANDS}
             self._clear_state(reason or "sin bloqueos", moment)
         else:
@@ -433,7 +457,7 @@ class MacAuthCoordinator:
                 "mode_before": result["bands"]["2.4G"]["mode_before"],
                 "mode_after": reference.get("mode_after", 0),
                 "mode_changed": any(
-                    item.get("mode_changed")
+                    item.get("mode_before") != item.get("mode_after")
                     for item in result["bands"].values()
                 ),
                 "managed_after": sorted(
@@ -838,11 +862,11 @@ class MacAuthCoordinator:
         *,
         progress: ProgressCallback | None,
         percent: int,
-    ) -> None:
+    ) -> int | None:
         if not state["changed_mode"] or state["previous_mode"] is None:
-            return
+            return None
         if state["managed"]:
-            return
+            return None
         label = BAND_LABELS[band]
         snapshot = self.router.get_mac_auth_snapshot(
             self.ssid_index, band=band
@@ -862,3 +886,4 @@ class MacAuthCoordinator:
             )
         state["changed_mode"] = False
         state["previous_mode"] = None
+        return previous_mode

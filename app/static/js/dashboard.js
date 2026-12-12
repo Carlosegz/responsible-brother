@@ -16,12 +16,15 @@ const state = {
   settings: null,
   discovery: null,
   schedule: null,
+  unblockJobId: null,
+  unblockRunning: false,
 };
 
 const EVENT_LABELS = {
   block: "Bloqueo",
   unblock: "Desbloqueo",
   unblock_denied: "Desbloqueo denegado",
+  unblock_error: "Error de desbloqueo",
   manual_skip: "Excepción manual",
   block_edit: "Cambio de bloqueo",
   mac_change: "Cambio de MAC",
@@ -35,6 +38,7 @@ const EVENT_BADGES = {
   block: "badge--danger",
   unblock: "badge--success",
   unblock_denied: "badge--warning",
+  unblock_error: "badge--danger",
   manual_skip: "badge--warning",
   block_edit: "badge--info",
   mac_change: "badge--info",
@@ -181,6 +185,10 @@ function toast(message, type = "success") {
   item.textContent = message;
   stack.appendChild(item);
   window.setTimeout(() => item.remove(), 6500);
+}
+
+function wait(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 async function apiFetch(url, options = {}) {
@@ -2202,7 +2210,125 @@ async function submitBlock(event) {
   }
 }
 
+const UNBLOCK_BAND_LABELS = {
+  pending: "Pendiente",
+  working: "Procesando…",
+  verifying: "Verificando…",
+  retrying: "Reintentando…",
+  verified: "Verificado",
+  error: "Error",
+  router: "Error del router",
+  "validación": "Error de validación",
+};
+
+function renderUnblockBands(bands) {
+  const ids = {
+    "2.4G": "unblockBand24",
+    "5G": "unblockBand5",
+    auditoria: "unblockBandAudit",
+  };
+  Object.entries(ids).forEach(([band, id]) => {
+    const label = document.getElementById(id);
+    const item = label?.closest("li");
+    const value = bands?.[band] || "pending";
+    if (item) item.dataset.state = value;
+    if (label) label.textContent = UNBLOCK_BAND_LABELS[value] || value;
+  });
+}
+
+function setUnblockFormRunning(running) {
+  state.unblockRunning = running;
+  const form = document.getElementById("unblockForm");
+  if (form) {
+    form.querySelectorAll("input, textarea, select, button").forEach((element) => {
+      element.disabled = running;
+    });
+  }
+  if (!running) {
+    setDurationInputState("unblockDurationMode", "unblockMinutes");
+  }
+  const button = document.getElementById("confirmUnblockBtn");
+  if (button) {
+    button.disabled = running;
+    button.textContent = running ? "Desbloqueando…" : "Confirmar desbloqueo";
+  }
+}
+
+function resetUnblockProgress() {
+  state.unblockJobId = null;
+  const panel = document.getElementById("unblockProgress");
+  const fill = document.getElementById("unblockProgressFill");
+  const percent = document.getElementById("unblockProgressPercent");
+  const title = document.getElementById("unblockProgressTitle");
+  const bar = document.getElementById("unblockProgressBar");
+  const steps = document.getElementById("unblockProgressSteps");
+  const error = document.getElementById("unblockProgressError");
+  if (panel) {
+    panel.hidden = true;
+    panel.classList.remove("unblock-progress--error", "unblock-progress--success");
+  }
+  if (fill) fill.style.width = "0%";
+  if (percent) percent.textContent = "0%";
+  if (title) title.textContent = "Iniciando desbloqueo verificado…";
+  if (bar) bar.setAttribute("aria-valuenow", "0");
+  if (steps) steps.innerHTML = "";
+  if (error) {
+    error.hidden = true;
+    error.textContent = "";
+  }
+  renderUnblockBands({});
+  setUnblockFormRunning(false);
+}
+
+function renderUnblockJob(job) {
+  const panel = document.getElementById("unblockProgress");
+  if (!panel || !job) return;
+  panel.hidden = false;
+  const percentValue = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  const fill = document.getElementById("unblockProgressFill");
+  const percent = document.getElementById("unblockProgressPercent");
+  const title = document.getElementById("unblockProgressTitle");
+  const bar = document.getElementById("unblockProgressBar");
+  const steps = document.getElementById("unblockProgressSteps");
+  const error = document.getElementById("unblockProgressError");
+  if (fill) fill.style.width = `${percentValue}%`;
+  if (percent) percent.textContent = `${percentValue}%`;
+  if (bar) bar.setAttribute("aria-valuenow", String(percentValue));
+  if (title) title.textContent = job.message || "Desbloqueo en curso…";
+  renderUnblockBands(job.bands);
+  if (steps) {
+    steps.innerHTML = (job.steps || [])
+      .slice(-9)
+      .map((step) => `<li>${escapeHtml(step.message || "")}</li>`)
+      .join("");
+  }
+  const errorText = job.status === "error" ? job.error || job.message || "Error" : "";
+  panel.classList.toggle("unblock-progress--error", job.status === "error");
+  panel.classList.toggle("unblock-progress--success", job.status === "success");
+  if (error) {
+    error.hidden = !errorText;
+    error.textContent = errorText;
+  }
+}
+
+async function followUnblockJob(jobId) {
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const data = await apiFetch(`/api/unblock/jobs/${encodeURIComponent(jobId)}`);
+    const job = data.job;
+    renderUnblockJob(job);
+    if (job.status !== "running") return job;
+    await wait(600);
+  }
+  throw new Error(
+    "El desbloqueo tardó más de 10 minutos. Revisa el estado del router antes de reintentar."
+  );
+}
+
 function openUnblockDialog(deviceKeys = null) {
+  if (state.unblockRunning) {
+    toast("Hay un desbloqueo en curso; espera a que termine.", "error");
+    return;
+  }
   if (!state.data) {
     toast("Espera a que cargue el dashboard.", "error");
     return;
@@ -2228,17 +2354,22 @@ function openUnblockDialog(deviceKeys = null) {
   if (reason) reason.value = "";
   const restRadio = document.querySelector('input[name="unblockDurationMode"][value="rest_of_day"]');
   if (restRadio) restRadio.checked = true;
-  setDurationInputState("unblockDurationMode", "unblockMinutes");
+  resetUnblockProgress();
   setDialogOpen("unblockDialog", true);
   window.setTimeout(() => document.getElementById("dialogActor")?.focus(), 60);
 }
 
 function closeUnblockDialog() {
+  if (state.unblockRunning) {
+    toast("El desbloqueo está en curso; espera a que termine.", "error");
+    return;
+  }
   setDialogOpen("unblockDialog", false);
 }
 
 async function submitUnblock(event) {
   event.preventDefault();
+  if (state.unblockRunning) return;
   const actor = (document.getElementById("dialogActor")?.value || "").trim();
   const reason = (document.getElementById("dialogReason")?.value || "").trim();
   if (!actor) {
@@ -2262,34 +2393,86 @@ async function submitUnblock(event) {
     !window.confirm(
       `Se levantará el bloqueo de ${names} y la automatización se pausará ${durationText(
         duration
-      )}. ¿Continuar?`
+      )}. El desbloqueo se verificará en 2.4 GHz y 5 GHz. ¿Continuar?`
     )
   ) {
     return;
   }
 
-  const button = document.getElementById("confirmUnblockBtn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Procesando…";
+  resetUnblockProgress();
+  const panel = document.getElementById("unblockProgress");
+  if (panel) {
+    panel.hidden = false;
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
+  setUnblockFormRunning(true);
+  renderUnblockJob({
+    status: "running",
+    percent: 2,
+    message: "Iniciando desbloqueo verificado…",
+    bands: { "2.4G": "pending", "5G": "pending", auditoria: "pending" },
+    steps: [{ percent: 2, message: "Iniciando desbloqueo verificado…" }],
+  });
+
   try {
     const data = await apiFetch("/api/unblock", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actor, reason: reason || null, device_keys: deviceKeys, ...duration }),
+      body: JSON.stringify({
+        actor,
+        reason: reason || null,
+        device_keys: deviceKeys,
+        async: true,
+        ...duration,
+      }),
     });
-    localStorage.setItem("actorName", actor);
-    closeUnblockDialog();
-    toast(data.message || "Bloqueos levantados.", "success");
-    await loadDashboard();
-  } catch (error) {
-    toast(`No se pudo desbloquear: ${error.message}`, "error");
-  } finally {
-    if (button) {
-      button.disabled = false;
-      button.textContent = "Confirmar desbloqueo";
+    const started = data.job;
+    state.unblockJobId = started?.job_id || null;
+    if (started) renderUnblockJob(started);
+    if (!state.unblockJobId) {
+      throw new Error("El servidor no devolvió un identificador de desbloqueo.");
     }
+    const finalJob = await followUnblockJob(state.unblockJobId);
+    renderUnblockJob(finalJob);
+    localStorage.setItem("actorName", actor);
+    if (finalJob.status === "success") {
+      setUnblockFormRunning(false);
+      await wait(650);
+      setDialogOpen("unblockDialog", false);
+      toast(
+        finalJob.result?.message ||
+          "Desbloqueo completado y verificado en 2.4 GHz y 5 GHz.",
+        "success"
+      );
+      await loadDashboard();
+      return;
+    }
+    setUnblockFormRunning(false);
+    toast(
+      `No se pudo desbloquear: ${finalJob.error || finalJob.message || "error desconocido"}`,
+      "error"
+    );
+  } catch (error) {
+    setUnblockFormRunning(false);
+    const currentPanel = document.getElementById("unblockProgress");
+    const errorBox = document.getElementById("unblockProgressError");
+    const title = document.getElementById("unblockProgressTitle");
+    const percent = document.getElementById("unblockProgressPercent");
+    const bar = document.getElementById("unblockProgressBar");
+    const fill = document.getElementById("unblockProgressFill");
+    if (currentPanel) {
+      currentPanel.hidden = false;
+      currentPanel.classList.add("unblock-progress--error");
+    }
+    if (title) title.textContent = "No se pudo completar el desbloqueo";
+    if (percent) percent.textContent = "100%";
+    if (bar) bar.setAttribute("aria-valuenow", "100");
+    if (fill) fill.style.width = "100%";
+    if (errorBox) {
+      errorBox.hidden = false;
+      errorBox.textContent = error.message;
+    }
+    toast(`No se pudo desbloquear: ${error.message}`, "error");
   }
 }
 

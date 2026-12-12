@@ -15,6 +15,7 @@ from app.db import Database
 from app.router import ClientInfo, NetworkDevice, RouterError
 from app.service import AutomationService
 from app.utils import normalize_mac
+from tests.test_mac_auth import PerBandFakeRouter
 
 
 _CONFIG = load_app_config()
@@ -40,7 +41,9 @@ class FakeRouter:
     def get_network_devices(self) -> list[NetworkDevice]:
         return list(self.network_devices)
 
-    def prepare_mac_auth_block(self, mac: str, ssid_index: int = 0) -> dict:
+    def prepare_mac_auth_block(
+        self, mac: str, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
         if self.fail_add:
             raise RouterError("no se pudo agregar")
         normalized = normalize_mac(mac)
@@ -57,6 +60,7 @@ class FakeRouter:
             "mechanism": "mac_auth",
             "mac": normalized,
             "ssid_index": ssid_index,
+            "band": band,
             "previous_mode": previous_mode,
             "changed_mode": changed_mode,
             "added": added,
@@ -73,22 +77,44 @@ class FakeRouter:
             self.mac_auth_mode = int(state.get("previous_mode", 0))
         return removed
 
+    def release_mac_auth_blocks(
+        self,
+        macs: list[str],
+        state: dict | None = None,
+        *,
+        restore_mode: bool = True,
+    ) -> list[str]:
+        removed: list[str] = []
+        for mac in macs:
+            if self.release_mac_auth_block(mac, state):
+                removed.append(normalize_mac(mac))
+        return removed
+
     def get_mac_auth_entries(
-        self, mode: int | None = None, ssid_index: int = 0
+        self,
+        mode: int | None = None,
+        ssid_index: int = 0,
+        *,
+        band: str = "5G",
     ) -> list[str]:
         effective = self.mac_auth_mode if mode is None else int(mode)
         if effective != 1:
             return []
         return sorted(self.mac_auth_entries)
 
-    def set_mac_auth_mode(self, mode: int, ssid_index: int = 0) -> None:
+    def set_mac_auth_mode(
+        self, mode: int, ssid_index: int = 0, *, band: str = "5G"
+    ) -> None:
         if mode not in {0, 1, 2}:
             raise ValueError("modo inválido")
         self.mac_auth_mode = mode
 
-    def get_mac_auth_snapshot(self, ssid_index: int = 0) -> dict:
+    def get_mac_auth_snapshot(
+        self, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
         return {
             "ssid_index": ssid_index,
+            "band": band,
             "mode": self.mac_auth_mode,
             "deny_entries": sorted(self.mac_auth_entries),
             "allow_entries": [],
@@ -199,6 +225,32 @@ class AutomationServiceTests(unittest.TestCase):
         blocked = self.service.check_cycle(now=next_day)
         self.assertEqual(blocked["action"], "blocked")
         self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+
+    def test_manual_unblock_clears_both_band_entries(self):
+        router = PerBandFakeRouter()
+        service = AutomationService(self.config, self.db, router)
+        actor = ActorContext(name="Ana", source="dashboard")
+
+        service.manual_block(
+            actor,
+            device_keys=["tablet"],
+            duration_minutes=30,
+            now=self.t0,
+        )
+        tablet = self.config.devices["tablet"].mac_normalized
+        self.assertEqual(router.entries["2.4G"], {tablet})
+        self.assertEqual(router.entries["5G"], {tablet})
+
+        result = service.unblock_for_day(
+            actor,
+            device_keys=["tablet"],
+            now=self.t0 + timedelta(minutes=5),
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(router.entries, {"2.4G": set(), "5G": set()})
+        self.assertEqual(router.modes, {"2.4G": 0, "5G": 0})
+        self.assertIsNone(self.db.get_active_block())
 
     def test_manual_skip_without_active_block_creates_event_and_suppression(self):
         actor = ActorContext(name="Luis", ip="192.168.1.60", source="script")
@@ -371,6 +423,68 @@ class AutomationServiceTests(unittest.TestCase):
         with self.assertRaises(RouterError):
             self.service.process_expirations(now=self.t0 + timedelta(hours=2))
         self.assertIsNotNone(self.db.get_active_block())
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "unblock_error")
+        self.assertEqual(event["trigger"], "auto_expiry")
+        self.assertIn("No se confirmó el desbloqueo", event["message"])
+
+    def test_manual_unblock_failure_records_event_without_suppression(self):
+        self.service.check_cycle(now=self.t0)
+        actor = ActorContext(name="Ana", source="dashboard")
+        self.router.fail_remove = True
+
+        with self.assertRaises(RouterError):
+            self.service.unblock_for_day(actor, now=self.t0 + timedelta(minutes=5))
+
+        self.assertIsNotNone(self.db.get_active_block())
+        self.assertIsNone(
+            self.db.get_active_suppression(self.t0 + timedelta(minutes=5))
+        )
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "unblock_error")
+        self.assertEqual(event["trigger"], "manual")
+        self.assertEqual(event["actor_name"], "Ana")
+        self.assertIn("revisa la lista deny", event["message"].lower())
+
+    def test_manual_unblock_reports_progress_for_both_bands(self):
+        self.service.check_cycle(now=self.t0)
+        actor = ActorContext(name="Ana", source="dashboard")
+        events: list[dict] = []
+
+        result = self.service.unblock_for_day(
+            actor,
+            now=self.t0 + timedelta(minutes=5),
+            progress=events.append,
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["bands_verified"], ["2.4G", "5G"])
+        self.assertTrue(result["verification"]["verified"])
+        self.assertEqual(events[-1]["percent"], 100)
+        self.assertEqual(events[-1]["phase"], "completado")
+        messages = " ".join(event["message"] for event in events)
+        self.assertIn("2.4 GHz", messages)
+        self.assertIn("5 GHz", messages)
+        percentages = [event["percent"] for event in events]
+        self.assertEqual(percentages, sorted(percentages))
+
+    def test_edit_now_failure_records_event_and_keeps_block(self):
+        actor = ActorContext(name="Ana", source="dashboard")
+        block = self.service.manual_block(actor, now=self.t0, duration_minutes=120)
+        self.router.fail_remove = True
+
+        with self.assertRaises(RouterError):
+            self.service.edit_active_block(
+                actor,
+                block_id=block["block_id"],
+                mode="now",
+                now=self.t0 + timedelta(minutes=5),
+            )
+
+        self.assertIsNotNone(self.db.get_active_block())
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "unblock_error")
+        self.assertEqual(event["trigger"], "edited_now")
 
     # ------------------------------------------------------------------
     # Edición / programación del bloqueo

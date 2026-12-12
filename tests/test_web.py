@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,17 @@ class WebApiTests(unittest.TestCase):
 
         return Path("data/test-web.db")
 
+    def _wait_job(self, job_id: str) -> dict:
+        last = None
+        for _ in range(300):
+            response = self.client.get(f"/api/unblock/jobs/{job_id}")
+            self.assertEqual(response.status_code, 200, response.get_json())
+            last = response.get_json()["job"]
+            if last["status"] != "running":
+                return last
+            time.sleep(0.01)
+        self.fail(f"El trabajo {job_id} no terminó: {last}")
+
     def tearDown(self):
         self.db.close()
 
@@ -52,6 +64,10 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("schedule", data)
         self.assertEqual(data["schedule"]["blocked_count"], 0)
         self.assertEqual(data["mac_management"]["device_key"], "tablet")
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'id="unblockProgress"', page.data)
+        self.assertIn(b'id="unblockProgressSteps"', page.data)
 
     def test_public_schedule_is_available_without_pin(self):
         public = self.client.get("/api/public-status")
@@ -280,6 +296,85 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(len(unblocked.get_json()["block_ids"]), 1)
         self.assertNotIn(self.service.config.devices["tablet"].mac_normalized, self.router.mac_auth_entries)
         self.assertIn("AA:BB:CC:DD:EE:10", self.router.mac_auth_entries)
+
+    def test_async_unblock_reports_progress_and_verifies_both_bands(self):
+        blocked = self.client.post(
+            "/api/block-now",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet"],
+                "duration_mode": "minutes",
+                "minutes": 15,
+            },
+        )
+        self.assertEqual(blocked.status_code, 200, blocked.get_json())
+
+        started = self.client.post(
+            "/api/unblock",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet"],
+                "duration_mode": "minutes",
+                "minutes": 10,
+                "async": True,
+            },
+        )
+        self.assertEqual(started.status_code, 202, started.get_json())
+        job = started.get_json()["job"]
+        self.assertEqual(job["status"], "running")
+
+        final = self._wait_job(job["job_id"])
+        self.assertEqual(final["status"], "success", final)
+        self.assertEqual(final["percent"], 100)
+        self.assertEqual(final["bands"]["2.4G"], "verified")
+        self.assertEqual(final["bands"]["5G"], "verified")
+        self.assertEqual(final["bands"]["auditoria"], "verified")
+        self.assertTrue(final["result"]["verified"])
+        self.assertEqual(final["result"]["bands_verified"], ["2.4G", "5G"])
+        self.assertNotIn(
+            self.service.config.devices["tablet"].mac_normalized,
+            self.router.mac_auth_entries,
+        )
+        self.assertTrue(
+            any("2.4 GHz" in step["message"] for step in final["steps"])
+        )
+        self.assertTrue(
+            any("5 GHz" in step["message"] for step in final["steps"])
+        )
+
+    def test_async_unblock_failure_keeps_block_and_returns_error(self):
+        blocked = self.client.post(
+            "/api/block-now",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet"],
+                "duration_mode": "minutes",
+                "minutes": 15,
+            },
+        )
+        self.assertEqual(blocked.status_code, 200, blocked.get_json())
+        self.router.fail_remove = True
+
+        started = self.client.post(
+            "/api/unblock",
+            json={
+                "actor": "Ana",
+                "device_keys": ["tablet"],
+                "duration_mode": "minutes",
+                "minutes": 10,
+                "async": True,
+            },
+        )
+        self.assertEqual(started.status_code, 202, started.get_json())
+        final = self._wait_job(started.get_json()["job"]["job_id"])
+
+        self.assertEqual(final["status"], "error", final)
+        self.assertEqual(final["bands"]["auditoria"], "error")
+        self.assertIn("No se pudo levantar el bloqueo", final["error"])
+        self.assertIsNotNone(self.db.get_active_block())
+        self.assertIsNone(self.db.get_active_suppression(self.t0))
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "unblock_error")
 
     def test_parental_multi_device_endpoint(self):
         response = self.client.post(

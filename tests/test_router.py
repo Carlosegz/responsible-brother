@@ -114,6 +114,36 @@ class RouterClientTests(unittest.TestCase):
         """
         self.assertEqual(RouterClient._parse_mac_auth_mode(html, 0), 1)
 
+    def test_mac_auth_band_paths_are_independent(self):
+        self.assertEqual(
+            RouterClient.mac_auth_main_path("2.4G"),
+            "/cgi-bin/wlan_MACAuthentication.cgi",
+        )
+        self.assertEqual(
+            RouterClient.mac_auth_main_path("5G"),
+            "/cgi-bin/wlan5_MACAuthentication.cgi",
+        )
+        self.assertEqual(RouterClient.mac_auth_band_label("2.4G"), "2.4 GHz")
+        self.assertEqual(RouterClient.mac_auth_band_label("5GHz"), "5 GHz")
+        with self.assertRaises(ValueError):
+            RouterClient.mac_auth_main_path("6G")
+
+    def test_get_mac_auth_mode_reads_the_requested_band(self):
+        router = make_router()
+        seen: list[str] = []
+
+        def fake_mac_main(band: str = "5G") -> str:
+            seen.append(band)
+            return MAC_PAGE
+
+        try:
+            router._mac_auth_main = fake_mac_main  # type: ignore[method-assign]
+            self.assertEqual(router.get_mac_auth_mode(0, band="2.4G"), 1)
+            self.assertEqual(router.get_mac_auth_mode(0, band="5G"), 1)
+        finally:
+            router.close()
+        self.assertEqual(seen, ["2.4G", "5G"])
+
     def test_request_reauthenticates_when_session_was_replaced(self):
         router = make_router()
         try:
@@ -170,7 +200,7 @@ class RouterClientTests(unittest.TestCase):
         try:
             pages = ["<html>marco incompleto</html>", MAC_PAGE]
 
-            def fake_mac_main() -> str:
+            def fake_mac_main(band: str = "5G") -> str:
                 return pages.pop(0)
 
             router._mac_auth_main = fake_mac_main  # type: ignore[method-assign]
@@ -183,7 +213,7 @@ class RouterClientTests(unittest.TestCase):
     def test_get_mac_auth_mode_raises_after_three_invalid_pages(self):
         router = make_router()
         try:
-            router._mac_auth_main = lambda: "<html>marco incompleto</html>"  # type: ignore[method-assign]
+            router._mac_auth_main = lambda band="5G": "<html>marco incompleto</html>"  # type: ignore[method-assign]
             with patch("app.router.time.sleep"):
                 with self.assertRaises(RouterError):
                     router.get_mac_auth_mode(0)

@@ -70,28 +70,30 @@ run.py -> app.bootstrap.build_context()
               -> RouterClient                 portal MitraStar
               -> AutomationService
                     -> Scheduler (hilo)       tick 30 s; chequeo según config
-                    -> MacAuthCoordinator     lista Deny única
+                    -> MacAuthCoordinator     listas Deny 2.4/5G
               -> Flask/waitress (:8080)
 ```
 
 - `app/service.py`: lógica de negocio (dispositivos, configuración interactiva,
   bloqueos, expiraciones, supresiones, parental, cambio de MAC, serialización).
   Es el punto de entrada para cambios de comportamiento.
-- `app/mac_auth.py`: **única fuente de verdad** de la lista Deny. Calcula la
+- `app/mac_auth.py`: **única fuente de verdad** de las listas Deny. Calcula la
   unión de MACs de bloqueos activos y reglas parentales activas, aplica solo
-  diferencias, conserva el modo previo y lo restaura al quedarse sin MACs.
+  diferencias en 2.4 GHz y 5 GHz, conserva el modo previo de cada banda y lo
+  restaura al quedarse sin MACs gestionadas.
 - `app/router.py`: cliente del portal (CGI), login, parsing de clientes/mapa de
   red/MAC Authentication y recuperación de sesión/TLS.
 - `app/db.py`: esquema, consultas y migraciones idempotentes en `init_schema()`.
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 69 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 87 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
 `settings`,
-`devices` (CRUD y `discover`), `block-now`, `unblock`, `block/<id>/edit`,
+`devices` (CRUD y `discover`), `block-now`, `unblock` (con `async: true`
+inicia un job), `unblock/jobs/<id>`, `block/<id>/edit`,
 `devices/<key>/mac`, `parental/*`. El PIN protege todo salvo `/healthz`,
 `/api/public-status`, `/login` y los estáticos.
 
@@ -129,8 +131,10 @@ también requiere reinicio.
   cambio de MAC actualiza `devices` y sigue registrando el historial.
 - Estados de MAC Authentication: `0` Disable, `1` Deny, `2` Allow. La app
   rechaza trabajar en Allow y no activa Deny si la lista deshabilitada tiene
-  MACs no gestionadas. La configuración es global para 2.4 y 5 GHz: una sola
-  lista Deny cubre ambas bandas.
+  MACs no gestionadas. El portal expone **dos páginas independientes**:
+  `wlan_MACAuthentication.cgi` (2.4 GHz) y `wlan5_MACAuthentication.cgi`
+  (5 GHz). El coordinador debe aplicar y verificar cada banda por separado; no
+  asumas que una sola lista cubre ambas.
 - Las fechas se guardan en UTC (`to_iso`) y se muestran en la zona horaria
   efectiva (por defecto `America/Bogota`).
 - Reglas parentales: días con `weekday()` (0=lunes…6=domingo), minutos desde
@@ -141,8 +145,18 @@ también requiere reinicio.
 
 - Para bloquear: primero `set_mac_auth_mode(1)` y después agregar la MAC a Deny.
   Nunca al revés (la MAC quedaría en una lista inactiva).
-- No manipules MACs ajenas a `mac_auth_managed_macs`; el coordinador solo debe
-  quitar las que gestionó y restaurar el modo previo.
+- Todo desbloqueo debe verificar la **ausencia** de la MAC en 2.4 GHz y 5 GHz.
+  Si el router no la confirma, se reintenta hasta 3 veces; si sigue apareciendo,
+  se registra `unblock_error`, el bloqueo permanece activo y no se crea la
+  supresión. La restauración del modo previo se hace solo después de la
+  verificación final. No reportes un desbloqueo como exitoso sin esa verificación.
+- No manipules MACs ajenas a las gestionadas por la app. El estado se guarda por
+  banda en `mac_auth_band_state`; `mac_auth_managed_macs` se conserva como la
+  unión plana para compatibilidad. El coordinador solo debe quitar las MACs que
+  gestionó y restaurar el modo previo de cada banda.
+- En un desbloqueo parcial (otras MACs siguen deseadas en la misma banda) no
+  restaures el modo: mantén Deny hasta que no queden MACs gestionadas. Restaurar
+  antes de tiempo puede dejar sin bloqueo efectivo a las MACs restantes.
 - El bloqueo manual es por dispositivo y **no exige que todos estén conectados**.
   El parámetro legado `require_both_connected=True` y `block_now.py` sin
   `--force` mantienen la validación antigua para el flujo del proyector.

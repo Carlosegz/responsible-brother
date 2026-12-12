@@ -133,7 +133,13 @@ Cada `check_interval_minutes` (3 por defecto):
    - Guarda el modo previo de MAC Authentication de cada banda para poder
      restaurarlo.
    - Registra el bloqueo y su hora de fin.
-3. Si algún bloqueo cumple su hora de fin:
+3. Si el bloqueo **automático** del objetivo sigue activo y un dispositivo
+   monitoreado distinto del objetivo (la tablet) se desconectó, el mismo chequeo
+   levanta ese bloqueo y verifica la ausencia de la MAC en 2.4 GHz y 5 GHz. Solo
+   aplica a bloqueos `auto`; un bloqueo manual conserva su hora de fin. Si el
+   router no confirma el desbloqueo, se registra `unblock_error`, el bloqueo
+   sigue activo y se reintenta en el próximo chequeo.
+4. Si algún bloqueo cumple su hora de fin:
    - Se recalcula la lista Deny (otras MACs pueden seguir bloqueadas por sus
      propios bloqueos o reglas parentales).
    - Se cierra ese bloqueo y se deja un cooldown de un intervalo de chequeo.
@@ -364,8 +370,10 @@ python -m unittest discover -s tests -v
 
 Cubren:
 
-- bloqueo automático por objetivo/monitoreados, no duplicación, expiración y
-  cooldown;
+- bloqueo automático por objetivo/monitoreados, no duplicación, expiración,
+  cooldown y desbloqueo al desconectarse la tablet;
+- que el desbloqueo por desconexión no levante bloqueos manuales y conserve
+  otros bloqueos activos;
 - bloqueo manual por minutos y resto del día, por dispositivo y múltiple;
 - edición de cada bloqueo por minutos, fecha/hora y terminación inmediata;
 - desbloqueo manual y supresión temporal por dispositivo;
@@ -381,7 +389,7 @@ Cubren:
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **87/87 pruebas OK**.
+Actualmente son **93/93 pruebas OK**.
 
 Pruebas reales realizadas:
 

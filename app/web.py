@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 
 REASON_LABELS = {
     "auto_expiry": "Expiración programada",
+    "auto_monitored_disconnect": "Desconexión de dispositivo monitoreado",
     "manual": "Manual",
     "db_error": "Error de base de datos",
     "rule_missing": "Regla faltante",

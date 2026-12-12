@@ -82,7 +82,9 @@ const ACTION_LABELS = {
   suppressed: "Automatización pausada",
   not_both_connected: "No ambos conectados",
   dry_run_block: "Dry-run: bloquearía",
+  dry_run_unblock: "Dry-run: desbloquearía",
   just_unblocked: "Bloqueo programado finalizado",
+  unblocked_monitored_disconnect: "Bloqueo automático levantado",
   disabled: "Deshabilitado",
   error: "Error",
 };
@@ -91,6 +93,7 @@ const TRIGGER_LABELS = {
   auto: "Automático",
   manual: "Manual",
   auto_expiry: "Expiración programada",
+  auto_monitored_disconnect: "Desconexión de monitoreado",
   edited_now: "Terminado manualmente",
   parental_rule: "Regla parental",
   db_error: "Error de base de datos",

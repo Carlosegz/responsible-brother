@@ -7,7 +7,7 @@ Plataforma local de gestión de pantallas para el router MitraStar:
 - registrar y descubrir varios dispositivos, con alta manual o desde el router;
 - bloquear y desbloquear cualquier dispositivo, individualmente o en lote;
 - mantener el bloqueo automático opcional del objetivo cuando los monitoreados
-  están conectados;
+  están conectados y levantarlo en cuanto la tablet se desconecta;
 - editar o programar el fin de cada bloqueo activo;
 - gestionar reglas parentales propias para uno o varios dispositivos;
 - detectar manualmente la nueva MAC de cualquier dispositivo;
@@ -30,6 +30,8 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
 - Bloqueo real mediante **MAC Authentication** del router en modo **Deny**.
 - Bloqueo manual por dispositivo o selección múltiple, por minutos o resto del
   día, sin exigir conexión ni depender del proyector.
+- Desbloqueo automático inmediato del objetivo cuando la tablet se desconecta,
+  aplicado solo a bloqueos `auto` y conservando los bloqueos manuales.
 - Edición de cada bloqueo activo:
   - terminar ahora, con cooldown normal;
   - acotar por minutos;
@@ -60,7 +62,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
     desbloqueos que otra regla impediría;
   - misma información visible en la pantalla de acceso sin PIN, sin MAC ni IDs
     internos.
-- Pruebas unitarias y de API: **87/87 OK**.
+- Pruebas unitarias y de API: **93/93 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -115,17 +117,22 @@ En la última revisión:
 1. Cada `check_interval_minutes` se consultan los clientes de 2.4 y 5 GHz.
 2. Si el objetivo y los monitoreados están conectados, y el objetivo no tiene
    bloqueo, supresión o cooldown, se activa Deny y se agrega su MAC.
-3. Cada 30 segundos se revisan expiraciones. Al cumplirse el fin programado se
+3. Si el bloqueo automático del objetivo sigue activo y un dispositivo
+   monitoreado distinto del objetivo (la tablet) se desconecta, el chequeo
+   levanta ese bloqueo, verifica ambas bandas y registra
+   `auto_monitored_disconnect`. Solo aplica a bloqueos `auto`; si falla la
+   verificación se conserva el bloqueo y se reintenta en el próximo chequeo.
+4. Cada 30 segundos se revisan expiraciones. Al cumplirse el fin programado se
    recalcula la lista Deny y se cierra ese bloqueo.
-4. El bloqueo manual acepta `device_keys` y permite minutos o resto del día.
+5. El bloqueo manual acepta `device_keys` y permite minutos o resto del día.
    No exige conexión; el parámetro `require_both_connected=True` conserva la
    validación antigua para scripts/CLI.
-5. `edit_active_block` permite:
+6. `edit_active_block` permite:
    - `now`: termina el bloqueo y aplica cooldown;
    - `minutes`: fija un nuevo fin;
    - `rest_of_day`: fija la medianoche local;
    - `datetime`: programa fecha y hora exactas.
-6. El desbloqueo manual crea una supresión por dispositivo. Las reglas
+7. El desbloqueo manual crea una supresión por dispositivo. Las reglas
    parentales activas no se desactivan con ese botón.
 
 ### Coordinador de MAC Authentication
@@ -225,7 +232,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 87/87 OK |
+| `python -m unittest discover -s tests -v` | 93/93 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Descubrimiento con sesión reemplazada | OK, reautentica solo y devuelve los equipos |

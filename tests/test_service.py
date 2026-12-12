@@ -172,6 +172,122 @@ class AutomationServiceTests(unittest.TestCase):
         blocks = self.db.recent_blocks()
         self.assertEqual(len(blocks), 1)
 
+    def test_auto_block_is_lifted_when_monitored_tablet_disconnects(self):
+        self.service.check_cycle(now=self.t0)
+        block = self.db.get_active_block()
+        self.assertIsNotNone(block)
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+
+        self.assertEqual(result["action"], "unblocked_monitored_disconnect")
+        self.assertIsNone(self.db.get_active_block())
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 0)
+        ended = self.db.get_block(block["id"])
+        self.assertEqual(ended["end_reason"], "auto_monitored_disconnect")
+        self.assertTrue(self.db.get_state("autoblock_cooldown_until"))
+        events = self.db.recent_events()
+        self.assertEqual(events[0]["event_type"], "unblock")
+        self.assertEqual(events[0]["trigger"], "auto_monitored_disconnect")
+        self.assertIn("Tablet", events[0]["message"])
+
+    def test_manual_block_survives_monitored_tablet_disconnect(self):
+        actor = ActorContext(name="Carlos", source="script")
+        block = self.service.manual_block(
+            actor, duration_minutes=60, now=self.t0
+        )
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+
+        self.assertEqual(result["action"], "active_block")
+        self.assertIsNotNone(self.db.get_active_block())
+        self.assertIsNone(self.db.get_block(block["block_id"])["ended_at"])
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+
+    def test_auto_unblock_keeps_other_manual_blocks(self):
+        actor = ActorContext(name="Carlos", source="script")
+        added = self.service.add_device(
+            actor, name="Consola", mac="AA:BB:CC:DD:EE:10", now=self.t0
+        )
+        console_mac = "AA:BB:CC:DD:EE:10"
+        self.service.manual_block(
+            actor,
+            duration_minutes=60,
+            device_keys=[added["key"]],
+            now=self.t0,
+        )
+        self.service.check_cycle(now=self.t0 + timedelta(minutes=1))
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+
+        self.assertEqual(result["action"], "unblocked_monitored_disconnect")
+        active = self.db.get_active_blocks()
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["mac"], console_mac)
+        self.assertNotIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertIn(console_mac, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+
+    def test_auto_unblock_failure_keeps_block_active(self):
+        self.service.check_cycle(now=self.t0)
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+        self.router.fail_remove = True
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+
+        self.assertEqual(result["action"], "error")
+        self.assertIsNotNone(self.db.get_active_block())
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        event = self.db.recent_events()[0]
+        self.assertEqual(event["event_type"], "unblock_error")
+        self.assertEqual(event["trigger"], "auto_monitored_disconnect")
+
+    def test_dry_run_reports_auto_unblock_without_changes(self):
+        self.service.check_cycle(now=self.t0)
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+
+        result = self.service.check_cycle(
+            now=self.t0 + timedelta(minutes=5), dry_run=True
+        )
+
+        self.assertEqual(result["action"], "dry_run_unblock")
+        self.assertIsNotNone(self.db.get_active_block())
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        self.assertEqual(self.db.recent_events()[0]["event_type"], "block")
+
+    def test_auto_unblock_respects_active_parental_rule(self):
+        actor = ActorContext(name="Marta", source="dashboard")
+        self.service.create_parental_rule(
+            actor,
+            device_key="projector",
+            name="Tarde",
+            days=[6],
+            start_minute=14 * 60,
+            end_minute=20 * 60,
+            now=self.t0,
+        )
+        self.service.check_cycle(now=self.t0)
+        self.router.clients = [ClientInfo(PROJECTOR, "192.168.1.27", "5G", True)]
+
+        result = self.service.check_cycle(now=self.t0 + timedelta(minutes=5))
+
+        self.assertEqual(result["action"], "unblocked_monitored_disconnect")
+        self.assertIn("regla parental", result["message"])
+        self.assertIsNone(self.db.get_active_block())
+        self.assertIn(PROJECTOR, self.router.mac_auth_entries)
+        self.assertEqual(self.router.mac_auth_mode, 1)
+        events = self.db.recent_events()
+        self.assertEqual(events[0]["event_type"], "unblock_denied")
+        self.assertEqual(events[0]["trigger"], "parental_rule")
+        self.assertEqual(events[1]["event_type"], "unblock")
+        self.assertEqual(events[1]["trigger"], "auto_monitored_disconnect")
+
     def test_expires_after_two_hours_and_does_not_reblock_same_cycle(self):
         self.service.check_cycle(now=self.t0)
         expired = self.service.process_expirations(now=self.t0 + timedelta(hours=2))

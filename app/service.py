@@ -1425,6 +1425,152 @@ class AutomationService:
     # ------------------------------------------------------------------
     # Ciclo de verificación
     # ------------------------------------------------------------------
+    def _disconnected_monitored_companions(
+        self,
+        block: Optional[dict[str, Any]],
+        devices: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """Monitoreados distintos del objetivo que ya no están conectados.
+
+        Solo invalida bloqueos automáticos creados cuando todos los
+        monitoreados estaban conectados. Un bloqueo manual debe conservarse
+        hasta su hora de fin, aunque la tablet se desconecte.
+        """
+        if not block or block.get("trigger") != "auto":
+            return []
+        disconnected: list[str] = []
+        for key in self.config.monitored_devices:
+            if key == self.config.target_device:
+                continue
+            state = devices.get(key) or {}
+            if not state.get("connected"):
+                disconnected.append(key)
+        return disconnected
+
+    def _release_auto_block_on_monitored_disconnect(
+        self,
+        block: dict[str, Any],
+        disconnected_keys: list[str],
+        devices: dict[str, dict[str, Any]],
+        both_connected: bool,
+        *,
+        moment: datetime,
+        dry_run: bool,
+    ) -> Optional[CheckResult]:
+        """Levanta un bloqueo automático si ya no se cumple su disparador."""
+        if not disconnected_keys:
+            return None
+        block_id = int(block["id"])
+        target_name = block.get("device_name") or block["mac"]
+        names = " y ".join(
+            self.config.devices[key].name
+            for key in disconnected_keys
+            if key in self.config.devices
+        )
+        verb = "se desconectó" if len(disconnected_keys) == 1 else "se desconectaron"
+        reason_text = f"{names} {verb}"
+
+        if dry_run:
+            return CheckResult(
+                checked_at=moment,
+                both_connected=both_connected,
+                devices=devices,
+                action="dry_run_unblock",
+                message=(
+                    f"{reason_text}: se levantaría el bloqueo automático de "
+                    f"{target_name}."
+                ),
+                block_id=block_id,
+            )
+
+        try:
+            self._reconcile_mac_auth(
+                moment,
+                reason="desconexión de dispositivo monitoreado",
+                exclude_block_ids={block_id},
+            )
+        except RouterError as exc:
+            detail = (
+                "El bloqueo automático sigue activo y se reintentará en el "
+                "próximo chequeo."
+            )
+            self._set_error(
+                "No se pudo levantar automáticamente el bloqueo por "
+                f"desconexión: {exc}. {detail}",
+                moment,
+            )
+            self._record_unblock_error(
+                [block],
+                moment=moment,
+                trigger="auto_monitored_disconnect",
+                source="scheduler",
+                error=exc,
+                detail=detail,
+            )
+            return CheckResult(
+                checked_at=moment,
+                both_connected=both_connected,
+                devices=devices,
+                action="error",
+                message="No se pudo levantar el bloqueo automático por desconexión.",
+                block_id=block_id,
+                error=str(exc),
+            )
+
+        parental_rules = self._active_parental_rules_by_mac(moment).get(
+            normalize_mac(block["mac"]), []
+        )
+        self.db.end_block(
+            block_id,
+            ended_at=moment,
+            reason="auto_monitored_disconnect",
+            details=f"Bloqueo automático levantado porque {reason_text}.",
+        )
+        self.db.add_event(
+            event_type="unblock",
+            block_id=block_id,
+            mac=block["mac"],
+            device_name=block.get("device_name"),
+            trigger="auto_monitored_disconnect",
+            actor_name="sistema",
+            source="scheduler",
+            message=(
+                f"Bloqueo automático levantado porque {reason_text}. "
+                "La regla de ambos dispositivos conectados ya no se cumple."
+            ),
+            created_at=moment,
+        )
+        if parental_rules:
+            self.db.add_event(
+                event_type="unblock_denied",
+                block_id=block_id,
+                mac=block["mac"],
+                device_name=block.get("device_name"),
+                trigger="parental_rule",
+                actor_name="sistema",
+                source="scheduler",
+                message=self._parental_unblock_denied_message(parental_rules),
+                created_at=moment,
+            )
+        self._set_autoblock_cooldown(moment)
+        message = (
+            f"Se levantó el bloqueo automático de {target_name} porque "
+            f"{reason_text}. No se vuelve a bloquear en este mismo ciclo."
+        )
+        if parental_rules:
+            message += f" {target_name} sigue bloqueado por una regla parental."
+        LOGGER.info(
+            "Bloqueo automático %s levantado: %s.", block_id, reason_text
+        )
+        return CheckResult(
+            checked_at=moment,
+            both_connected=both_connected,
+            devices=devices,
+            action="unblocked_monitored_disconnect",
+            message=message,
+            block_id=block_id,
+        )
+
     def check_cycle(
         self, now: datetime | None = None, dry_run: bool | None = None
     ) -> dict[str, Any]:
@@ -1490,6 +1636,22 @@ class AutomationService:
             return result.to_dict()
 
         devices, both_connected = self._build_device_states(clients)
+        disconnected_monitored = self._disconnected_monitored_companions(
+            active_target, devices
+        )
+        if disconnected_monitored:
+            auto_unblock = self._release_auto_block_on_monitored_disconnect(
+                active_target,
+                disconnected_monitored,
+                devices,
+                both_connected,
+                moment=moment,
+                dry_run=use_dry_run,
+            )
+            if auto_unblock is not None:
+                self._set_last_check(auto_unblock)
+                return auto_unblock.to_dict()
+
         denied_expirations = [
             item for item in expired if item.get("still_blocked_by_parental")
         ]

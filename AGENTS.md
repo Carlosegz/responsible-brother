@@ -14,6 +14,9 @@ Funciones actuales:
   clientes y el mapa de red del router.
 - Bloqueo automático opcional del objetivo cuando los dispositivos monitoreados
   están conectados.
+- Desbloqueo inmediato del bloqueo automático del objetivo cuando un
+  dispositivo monitoreado distinto del objetivo (la tablet) se desconecta. Los
+  bloqueos manuales conservan su hora de fin.
 - Bloqueo y desbloqueo manual por dispositivo o por selección múltiple, sin
   depender del proyector ni de la regla automática.
 - Edición de cada bloqueo activo (minutos, resto del día, fecha/hora exacta,
@@ -87,7 +90,7 @@ run.py -> app.bootstrap.build_context()
 - `app/web.py`, `app/templates/`, `app/static/`: Flask, PIN, API y dashboard.
 - `scripts/`: CLI (`block_now`, `unblock_day`, `check_now`,
   `router_diagnostics`, `router_smoke_test`).
-- `tests/`: 87 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
+- `tests/`: 93 pruebas unitarias/API; `test_router.py` usa HTML capturado, no
   red real.
 
 API principal bajo `/api/`: `dashboard`, `public-status`, `status`, `connectivity`,
@@ -160,6 +163,10 @@ también requiere reinicio.
 - El bloqueo manual es por dispositivo y **no exige que todos estén conectados**.
   El parámetro legado `require_both_connected=True` y `block_now.py` sin
   `--force` mantienen la validación antigua para el flujo del proyector.
+- El desbloqueo por desconexión solo aplica a bloques con `trigger='auto'`
+  (creados por la regla de objetivo + monitoreados). Nunca debe levantar un
+  bloqueo manual, y al liberar una MAC debe conservar los demás bloqueos o
+  reglas parentales activas.
 - Las supresiones (`suppressions.device_key`) pausan solo el dispositivo
   seleccionado. Las filas antiguas con `device_key NULL` se interpretan como
   pausa global.
@@ -193,7 +200,9 @@ también requiere reinicio.
   tests o `check_now.py --dry-run`.
 - La configuración interactiva se aplica sobre la marcha. Si cambias el
   dispositivo objetivo o los monitoreados, el siguiente chequeo puede bloquear
-  otro equipo; revisa la pestaña Configuración antes de guardar.
+  otro equipo; revisa la pestaña Configuración antes de guardar. El desbloqueo
+  por desconexión se evalúa en `check_cycle` (cada `check_interval_minutes`),
+  no en cada tick de 30 s.
 - La lista de dispositivos no se puede quedar vacía. Para retirar un equipo con
   reglas parentales, primero elimina sus reglas; si tiene bloqueo, termínalo.
 - El portal MitraStar admite **una sola sesión**. Si abres el navegador o

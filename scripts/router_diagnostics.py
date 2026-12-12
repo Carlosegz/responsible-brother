@@ -27,9 +27,12 @@ def main() -> int:
         context.router.login()
         clients = context.router.get_clients()
         rules = context.router.list_parental_rules()
-        mac_auth = context.router.get_mac_auth_snapshot(
-            context.config.mac_auth_ssid_index
-        )
+        mac_auth = {
+            band: context.router.get_mac_auth_snapshot(
+                context.config.mac_auth_ssid_index, band=band
+            )
+            for band in ("2.4G", "5G")
+        }
         payload = {
             "ok": True,
             "clients": [asdict(client) for client in clients],

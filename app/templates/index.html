@@ -687,6 +687,23 @@
         activas no se desactivan.
       </p>
 
+      <div class="unblock-progress" id="unblockProgress" hidden aria-live="polite">
+        <div class="unblock-progress__head">
+          <strong id="unblockProgressTitle">Iniciando desbloqueo verificado…</strong>
+          <span id="unblockProgressPercent">0%</span>
+        </div>
+        <div class="progress" id="unblockProgressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="progress__fill" id="unblockProgressFill"></div>
+        </div>
+        <ul class="unblock-progress__bands">
+          <li data-band="2.4G"><span class="progress-dot"></span><span>2.4 GHz</span><em id="unblockBand24">Pendiente</em></li>
+          <li data-band="5G"><span class="progress-dot"></span><span>5 GHz</span><em id="unblockBand5">Pendiente</em></li>
+          <li data-band="auditoria"><span class="progress-dot"></span><span>Auditoría</span><em id="unblockBandAudit">Pendiente</em></li>
+        </ul>
+        <ol class="unblock-progress__steps" id="unblockProgressSteps"></ol>
+        <p class="unblock-progress__error" id="unblockProgressError" hidden></p>
+      </div>
+
       <fieldset class="device-fieldset">
         <legend>Dispositivos a desbloquear</legend>
         <div class="device-check-grid" id="unblockDeviceGrid"></div>
@@ -725,6 +742,7 @@
       </fieldset>
 
       <p class="tiny" id="dialogAuditHint">Se guardará tu IP y, si se puede, tu MAC.</p>
+
       <div class="dialog__actions">
         <button type="button" class="button button--ghost" id="cancelDialogBtn">Cancelar</button>
         <button type="submit" class="button button--danger" id="confirmUnblockBtn">Confirmar desbloqueo</button>

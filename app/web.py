@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hmac
 import logging
+import threading
+import time
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from flask import (
     Flask,
@@ -115,6 +119,228 @@ def _parse_duration(
     return minutes, False
 
 
+@dataclass
+class UnblockJob:
+    """Estado en memoria de un desbloqueo con barra de progreso."""
+
+    job_id: str
+    status: str = "running"
+    percent: int = 2
+    message: str = "Iniciando desbloqueo verificado…"
+    phase: str = "preparando"
+    band: str | None = None
+    bands: dict[str, str] = field(
+        default_factory=lambda: {
+            "2.4G": "pending",
+            "5G": "pending",
+            "auditoria": "pending",
+        }
+    )
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    error_code: int = 500
+    created_at: float = field(default_factory=time.monotonic)
+    updated_at: float = field(default_factory=time.monotonic)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "percent": self.percent,
+            "message": self.message,
+            "phase": self.phase,
+            "band": self.band,
+            "bands": dict(self.bands),
+            "steps": list(self.steps),
+            "result": self.result,
+            "error": self.error,
+            "error_code": self.error_code,
+        }
+
+
+class UnblockJobManager:
+    """Ejecuta los desbloqueos en segundo plano y expone su progreso."""
+
+    MAX_JOB_AGE_SECONDS = 15 * 60
+
+    def __init__(self, service: AutomationService):
+        self.service = service
+        self._lock = threading.Lock()
+        self._jobs: dict[str, UnblockJob] = {}
+
+    def _cleanup_locked(self) -> None:
+        cutoff = time.monotonic() - self.MAX_JOB_AGE_SECONDS
+        for job_id, job in list(self._jobs.items()):
+            if job.status != "running" and job.updated_at < cutoff:
+                self._jobs.pop(job_id, None)
+
+    def start(
+        self,
+        *,
+        actor,
+        reason: str | None,
+        duration_minutes: int | None,
+        until_end_of_day: bool,
+        device_keys: list[str] | None,
+    ) -> UnblockJob:
+        with self._lock:
+            self._cleanup_locked()
+            if any(
+                job.status == "running" for job in self._jobs.values()
+            ):
+                raise RuntimeError(
+                    "Ya hay un desbloqueo en curso. Espera a que termine."
+                )
+            job = UnblockJob(job_id=uuid4().hex)
+            job.steps.append(
+                {
+                    "percent": job.percent,
+                    "message": job.message,
+                    "phase": job.phase,
+                }
+            )
+            self._jobs[job.job_id] = job
+
+        thread = threading.Thread(
+            target=self._run,
+            args=(
+                job.job_id,
+                actor,
+                reason,
+                duration_minutes,
+                until_end_of_day,
+                device_keys,
+            ),
+            name=f"unblock-{job.job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return job
+
+    def get(self, job_id: str) -> UnblockJob | None:
+        with self._lock:
+            self._cleanup_locked()
+            return self._jobs.get(job_id)
+
+    def _update_progress(self, job_id: str, event: dict[str, Any]) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status != "running":
+                return
+            job.percent = max(
+                job.percent, int(event.get("percent", job.percent))
+            )
+            message = str(event.get("message") or "").strip()
+            if message:
+                job.message = message
+            job.phase = str(event.get("phase") or job.phase)
+            band = event.get("band")
+            if band in ("2.4G", "5G"):
+                job.band = band
+                band_state = event.get("band_state")
+                if band_state:
+                    job.bands[band] = str(band_state)
+            if job.phase in {"guardando", "completado"}:
+                job.bands["auditoria"] = (
+                    "verified" if job.phase == "completado" else "working"
+                )
+            if message and (
+                not job.steps or job.steps[-1].get("message") != message
+            ):
+                job.steps.append(
+                    {
+                        "percent": job.percent,
+                        "message": message,
+                        "phase": job.phase,
+                        "band": job.band,
+                    }
+                )
+                if len(job.steps) > 14:
+                    job.steps = job.steps[-14:]
+            job.updated_at = time.monotonic()
+
+    def _run(
+        self,
+        job_id: str,
+        actor,
+        reason: str | None,
+        duration_minutes: int | None,
+        until_end_of_day: bool,
+        device_keys: list[str] | None,
+    ) -> None:
+        try:
+            result = self.service.unblock_for_day(
+                actor,
+                reason=reason,
+                duration_minutes=duration_minutes,
+                until_end_of_day=until_end_of_day,
+                device_keys=device_keys,
+                progress=lambda event: self._update_progress(job_id, event),
+            )
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return
+                job.status = "success"
+                job.percent = 100
+                job.phase = "completado"
+                job.bands["2.4G"] = "verified"
+                job.bands["5G"] = "verified"
+                job.bands["auditoria"] = "verified"
+                job.message = (
+                    result.get("message")
+                    or "Desbloqueo completado y verificado."
+                )
+                job.result = result
+                job.updated_at = time.monotonic()
+        except ValueError as exc:
+            self._fail(job_id, str(exc), 400, "validación")
+        except RouterError as exc:
+            self._fail(
+                job_id,
+                f"No se pudo levantar el bloqueo en el router: {exc}",
+                502,
+                "router",
+            )
+        except Exception:
+            LOGGER.exception("Error inesperado en el desbloqueo en segundo plano.")
+            self._fail(
+                job_id,
+                "Error inesperado al levantar el bloqueo. Revisa los logs.",
+                500,
+                "error",
+            )
+
+    def _fail(
+        self, job_id: str, message: str, error_code: int, phase: str
+    ) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job.status = "error"
+            job.percent = 100
+            job.phase = "error"
+            job.message = message
+            job.error = message
+            job.error_code = error_code
+            current_band = job.band
+            if current_band in ("2.4G", "5G") and job.bands.get(
+                current_band
+            ) not in {"verified", "error"}:
+                job.bands[current_band] = phase
+            job.bands["auditoria"] = "error"
+            job.steps.append(
+                {
+                    "percent": 100,
+                    "message": message,
+                    "phase": "error",
+                }
+            )
+            job.updated_at = time.monotonic()
+
+
 def create_app(service: AutomationService, config: AppConfig) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     app.secret_key = config.secret_key
@@ -123,6 +349,7 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
         SESSION_COOKIE_SAMESITE="Lax",
         PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
     )
+    unblock_jobs = UnblockJobManager(service)
 
     @app.before_request
     def require_auth() -> Any:
@@ -361,6 +588,21 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             )
             device_keys = _parse_device_keys(payload)
             actor = _actor_from_request(actor_name, service.config)
+            if _as_bool(payload.get("async"), False):
+                job = unblock_jobs.start(
+                    actor=actor,
+                    reason=reason,
+                    duration_minutes=duration_minutes,
+                    until_end_of_day=until_end_of_day,
+                    device_keys=device_keys,
+                )
+                LOGGER.info(
+                    "Desbloqueo manual en segundo plano iniciado por %s "
+                    "(job %s).",
+                    actor.name,
+                    job.job_id,
+                )
+                return jsonify({"ok": True, "job": job.to_dict()}), 202
             result = service.unblock_for_day(
                 actor,
                 reason=reason,
@@ -377,6 +619,8 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
             return jsonify(result)
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
         except RouterError as exc:
             LOGGER.exception("Fallo del router al desbloquear manualmente.")
             return (
@@ -399,6 +643,21 @@ def create_app(service: AutomationService, config: AppConfig) -> Flask:
                 ),
                 500,
             )
+
+    @app.route("/api/unblock/jobs/<job_id>", methods=["GET"])
+    def api_unblock_job(job_id: str) -> Any:
+        job = unblock_jobs.get(job_id)
+        if job is None:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "El trabajo de desbloqueo no existe o expiró.",
+                    }
+                ),
+                404,
+            )
+        return jsonify({"ok": True, "job": job.to_dict()})
 
     @app.route("/api/block/<int:block_id>/edit", methods=["POST"])
     def api_edit_block(block_id: int) -> Any:

@@ -1067,6 +1067,61 @@ class AutomationService:
         )
         LOGGER.error(message)
 
+    @staticmethod
+    def _emit_progress(
+        progress: Callable[[dict[str, Any]], None] | None,
+        percent: int,
+        message: str,
+        **extra: Any,
+    ) -> None:
+        if progress is None:
+            return
+        try:
+            progress(
+                {
+                    "percent": max(0, min(100, int(percent))),
+                    "message": message,
+                    **extra,
+                }
+            )
+        except Exception:
+            LOGGER.exception("El callback de progreso del desbloqueo falló.")
+
+    def _record_unblock_error(
+        self,
+        blocks: Iterable[dict[str, Any]],
+        *,
+        moment: datetime,
+        trigger: str,
+        source: str,
+        error: Exception,
+        actor: ActorContext | None = None,
+        detail: str = "",
+    ) -> None:
+        """Registra un evento de error cuando el router no confirma el desbloqueo."""
+        message = "No se confirmó el desbloqueo en el router."
+        if detail:
+            message += f" {detail}"
+        message += f" Detalle: {error}"
+        items = list(blocks)
+        if not items:
+            items = [{}]
+        for block in items:
+            self.db.add_event(
+                event_type="unblock_error",
+                block_id=int(block["id"]) if block.get("id") is not None else None,
+                mac=block.get("mac"),
+                device_name=block.get("device_name"),
+                trigger=trigger,
+                actor_name=actor.name if actor else "sistema",
+                actor_ip=actor.ip if actor else None,
+                actor_mac=actor.mac if actor else None,
+                user_agent=actor.user_agent if actor else None,
+                source=source,
+                message=message,
+                created_at=moment,
+            )
+
     # ------------------------------------------------------------------
     # Inspección de dispositivos
     # ------------------------------------------------------------------
@@ -1144,9 +1199,19 @@ class AutomationService:
                 exclude_block_ids=expired_ids,
             )
         except RouterError as exc:
+            detail = "El bloqueo sigue activo y se reintentará en el próximo chequeo."
             self._set_error(
-                "No se pudo levantar automáticamente el bloqueo: " + str(exc),
+                "No se pudo levantar automáticamente el bloqueo: "
+                f"{exc}. {detail}",
                 moment,
+            )
+            self._record_unblock_error(
+                expired_blocks,
+                moment=moment,
+                trigger="auto_expiry",
+                source="scheduler",
+                error=exc,
+                detail=detail,
             )
             raise
 
@@ -1818,14 +1883,21 @@ class AutomationService:
         until_end_of_day: bool = False,
         device_keys: Iterable[str] | None = None,
         now: datetime | None = None,
+        progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Levanta bloqueos y aplica una supresión por dispositivo.
+        """Levanta bloqueos, verifica ambas bandas y aplica una supresión.
 
         Sin device_keys levanta todos los bloqueos activos; si no hay ninguno,
         usa el dispositivo objetivo de la automatización.
         """
         moment = ensure_utc(now or self.now_utc())
         self._validate_manual_duration(duration_minutes, until_end_of_day)
+        self._emit_progress(
+            progress,
+            2,
+            "Validando bloqueos activos y supresiones…",
+            phase="preparando",
+        )
         local_date = self.local_now(moment).date().isoformat()
         active_blocks = self.db.get_active_blocks()
         active_by_mac: dict[str, dict[str, Any]] = {}
@@ -1869,17 +1941,52 @@ class AutomationService:
             key: self.config.devices[key].mac_normalized in desired_without
             for key in keys
         }
+        self._emit_progress(
+            progress,
+            6,
+            "Aplicando el desbloqueo y verificando 2.4 GHz y 5 GHz…",
+            phase="desbloqueando",
+        )
         try:
-            self.mac_auth.reconcile(
+            verification = self.mac_auth.reconcile(
                 desired_without,
                 reason="desbloqueo manual",
                 now=moment,
+                progress=progress,
             )
         except RouterError as exc:
-            self._set_error(
-                f"No se pudo levantar el bloqueo manualmente: {exc}", moment
+            detail = (
+                "El bloqueo sigue activo y no se creó la supresión. "
+                "Revisa la lista Deny del router."
+            )
+            message = f"No se pudo levantar el bloqueo manualmente: {exc}"
+            self._set_error(f"{message} {detail}", moment)
+            self._record_unblock_error(
+                selected_blocks,
+                moment=moment,
+                trigger="manual",
+                source=actor.source,
+                error=exc,
+                actor=actor,
+                detail=detail,
+            )
+            self._emit_progress(
+                progress,
+                100,
+                message,
+                phase="error",
+                band=getattr(exc, "band", None),
+                band_state="error",
+                error=message,
             )
             raise
+
+        self._emit_progress(
+            progress,
+            93,
+            "Guardando el fin del bloqueo, la supresión y la auditoría…",
+            phase="guardando",
+        )
 
         ended_ids: list[int] = []
         for block in selected_blocks:
@@ -1960,6 +2067,13 @@ class AutomationService:
             duration_label,
             self.format_local(suppression_until),
         )
+        self._emit_progress(
+            progress,
+            100,
+            "Desbloqueo completado y verificado en 2.4 GHz y 5 GHz.",
+            phase="completado",
+            band_state="verified",
+        )
         return {
             "ok": True,
             "event_type": "unblock" if ended_ids else "manual_skip",
@@ -1971,6 +2085,9 @@ class AutomationService:
             "suppressed_until_local": self.format_local(suppression_until),
             "parental_still_blocking": parental_still,
             "parental_by_device": parental_by_key,
+            "verified": True,
+            "bands_verified": ["2.4G", "5G"],
+            "verification": verification,
             "message": message,
         }
 
@@ -2045,11 +2162,29 @@ class AutomationService:
                 moment, exclude_block_ids={active_id}
             )
             still_parental = target_mac in desired_without_block
-            self.mac_auth.reconcile(
-                desired_without_block,
-                reason="bloqueo terminado manualmente",
-                now=moment,
-            )
+            try:
+                self.mac_auth.reconcile(
+                    desired_without_block,
+                    reason="bloqueo terminado manualmente",
+                    now=moment,
+                )
+            except RouterError as exc:
+                detail = (
+                    "El bloqueo sigue activo porque el router no confirmó el "
+                    "desbloqueo en ambas bandas."
+                )
+                message = f"No se pudo terminar el bloqueo: {exc}"
+                self._set_error(f"{message} {detail}", moment)
+                self._record_unblock_error(
+                    [active],
+                    moment=moment,
+                    trigger="edited_now",
+                    source=actor.source,
+                    error=exc,
+                    actor=actor,
+                    detail=detail,
+                )
+                raise
             self.db.end_block(
                 active_id,
                 ended_at=moment,

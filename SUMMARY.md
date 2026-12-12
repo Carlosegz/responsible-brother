@@ -60,7 +60,7 @@ Implementación terminada en `D:\Documentos\Fast_AI_Local\MAC_Restriction`:
     desbloqueos que otra regla impediría;
   - misma información visible en la pantalla de acceso sin PIN, sin MAC ni IDs
     internos.
-- Pruebas unitarias y de API: **64/64 OK**.
+- Pruebas unitarias y de API: **83/83 OK**.
 - UI validada en navegador sin errores JavaScript.
 
 ## Hallazgos técnicos importantes
@@ -73,8 +73,10 @@ El orden correcto es:
 2. Agregar la MAC a la lista Deny.
 
 Si se agrega la MAC estando en Disable y luego se cambia a Deny, la MAC queda en
-una lista que no se aplica. La configuración es global para 2.4 GHz y 5 GHz, así
-que una sola lista Deny cubre ambas bandas.
+una lista que no se aplica. El portal tiene **dos páginas independientes** de MAC
+Authentication: `wlan_MACAuthentication.cgi` para 2.4 GHz y
+`wlan5_MACAuthentication.cgi` para 5 GHz. El coordinador debe aplicar y verificar
+cada banda por separado.
 
 Por eso no se usó el Control Parental del router para la automatización: su
 límite práctico es de 4 reglas y su edición por MAC es rígida. La app tiene su
@@ -134,9 +136,14 @@ bloqueadas:
 - MACs de bloqueos activos;
 - MACs de dispositivos con reglas parentales activas.
 
-Aplica solo diferencias, conserva el modo previo del router y lo restaura cuando
-ya no queda ninguna MAC gestionada por la app. También serializa las
-reconciliaciones para evitar carreras entre scheduler y dashboard.
+Mantiene estado por banda (`mac_auth_band_state`), aplica solo diferencias en
+2.4 GHz y 5 GHz, conserva el modo previo de cada página y lo restaura cuando ya
+no queda ninguna MAC gestionada. Todo desbloqueo vuelve a leer ambas listas Deny
+y compara; si la MAC sigue presente, reintenta hasta tres veces. Si no se
+confirma la ausencia, registra un evento `unblock_error`, deja el bloqueo activo
+y no crea la supresión. El dashboard sigue el proceso con un trabajo en segundo
+plano y una barra de progreso. También serializa las reconciliaciones para evitar
+carreras entre scheduler y dashboard.
 
 ### Control parental
 
@@ -218,7 +225,7 @@ PIN inicial: `795522` (configurable en `.env`).
 
 | Prueba | Resultado |
 |---|---|
-| `python -m unittest discover -s tests -v` | 69/69 OK |
+| `python -m unittest discover -s tests -v` | 83/83 OK |
 | Login real al router y lectura de clientes | OK |
 | Lectura real del mapa de red con nombres/IP/MAC | OK |
 | Descubrimiento con sesión reemplazada | OK, reautentica solo y devuelve los equipos |

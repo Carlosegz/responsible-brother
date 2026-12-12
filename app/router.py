@@ -766,14 +766,70 @@ class RouterClient:
     # ------------------------------------------------------------------
     # MAC Authentication (mecanismo de bloqueo de la automatización)
     # ------------------------------------------------------------------
-    MAC_AUTH_MAIN_PATH = "/cgi-bin/wlan5_MACAuthentication.cgi"
-    MAC_AUTH_ADD_PATH = "/cgi-bin/wlan5_macfilter_add.cgi"
+    MAC_AUTH_BANDS = ("2.4G", "5G")
+    MAC_AUTH_BAND_LABELS = {"2.4G": "2.4 GHz", "5G": "5 GHz"}
+    # El portal expone una página independiente por banda. La lista Deny no es
+    # compartida: hay que aplicar y verificar cada banda por separado.
+    MAC_AUTH_MAIN_PATHS = {
+        "2.4G": "/cgi-bin/wlan_MACAuthentication.cgi",
+        "5G": "/cgi-bin/wlan5_MACAuthentication.cgi",
+    }
+    MAC_AUTH_MAIN_PATH = MAC_AUTH_MAIN_PATHS["5G"]
+    MAC_AUTH_ADD_PATHS = {
+        "2.4G": "/cgi-bin/wlan_macfilter_add.cgi",
+        "5G": "/cgi-bin/wlan5_macfilter_add.cgi",
+    }
+    MAC_AUTH_ADD_PATH = MAC_AUTH_ADD_PATHS["5G"]
     MAC_AUTH_LIST_PATH = "/cgi-bin/wlan_mac_address_list.cgi"
 
-    def _mac_auth_main(self) -> str:
+    @classmethod
+    def normalize_mac_auth_band(cls, band: str | None) -> str:
+        key = str(band or "5G").strip().upper().replace(" ", "")
+        aliases = {
+            "2.4": "2.4G",
+            "2.4GHZ": "2.4G",
+            "24": "2.4G",
+            "24G": "2.4G",
+            "2G": "2.4G",
+            "5": "5G",
+            "5GHZ": "5G",
+        }
+        key = aliases.get(key, key)
+        if key not in cls.MAC_AUTH_MAIN_PATHS:
+            raise ValueError(f"Banda de MAC Authentication desconocida: {band!r}.")
+        return key
+
+    @classmethod
+    def mac_auth_band_label(cls, band: str | None) -> str:
+        return cls.MAC_AUTH_BAND_LABELS[cls.normalize_mac_auth_band(band)]
+
+    @classmethod
+    def mac_auth_main_path(cls, band: str | None = "5G") -> str:
+        return cls.MAC_AUTH_MAIN_PATHS[cls.normalize_mac_auth_band(band)]
+
+    @classmethod
+    def mac_auth_add_path(cls, band: str | None = "5G") -> str:
+        return cls.MAC_AUTH_ADD_PATHS[cls.normalize_mac_auth_band(band)]
+
+    def _mac_auth_main(self, band: str = "5G") -> str:
         return self._request(
-            "GET", self.MAC_AUTH_MAIN_PATH, referer="/cgi-bin/indexmain.cgi"
+            "GET",
+            self.mac_auth_main_path(band),
+            referer="/cgi-bin/indexmain.cgi",
         ).text
+
+    def _select_mac_auth_ssid(self, ssid_index: int, band: str = "5G") -> None:
+        """Selecciona el SSID en la página de la banda antes de listar sus MACs."""
+        path = self.mac_auth_main_path(band)
+        self._request(
+            "POST",
+            path,
+            data=[
+                ("wlSsidIdx", str(int(ssid_index))),
+                ("wlanWEPFlag", "2"),
+            ],
+            referer=path,
+        )
 
     @staticmethod
     def _parse_mac_auth_mode(html: str, ssid_index: int) -> int | None:
@@ -812,17 +868,19 @@ class RouterClient:
                 return int(radio.group(1))
         return None
 
-    def get_mac_auth_mode(self, ssid_index: int = 0) -> int:
+    def get_mac_auth_mode(self, ssid_index: int = 0, *, band: str = "5G") -> int:
+        band = self.normalize_mac_auth_band(band)
         last_length = 0
         for attempt in range(3):
-            html = self._mac_auth_main()
+            html = self._mac_auth_main(band)
             last_length = len(html)
             mode = self._parse_mac_auth_mode(html, ssid_index)
             if mode is not None:
                 return mode
             LOGGER.warning(
-                "Respuesta de MAC Authentication sin FltMacMode%s "
+                "Respuesta de MAC Authentication %s sin FltMacMode%s "
                 "(intento %s/3, %s bytes).",
+                self.mac_auth_band_label(band),
                 ssid_index,
                 attempt + 1,
                 len(html),
@@ -831,29 +889,37 @@ class RouterClient:
                 time.sleep(0.7)
         raise RouterError(
             f"No se pudo leer el modo de MAC Authentication para SSID "
-            f"{ssid_index} (respuesta de {last_length} bytes sin el campo "
-            f"FltMacMode{ssid_index})."
+            f"{ssid_index} en {self.mac_auth_band_label(band)} (respuesta de "
+            f"{last_length} bytes sin el campo FltMacMode{ssid_index})."
         )
 
     def get_mac_auth_entries(
-        self, mode: int | None = None, ssid_index: int = 0
+        self,
+        mode: int | None = None,
+        ssid_index: int = 0,
+        *,
+        band: str = "5G",
     ) -> list[str]:
+        band = self.normalize_mac_auth_band(band)
         if mode is None:
-            mode = self.get_mac_auth_mode(ssid_index)
+            mode = self.get_mac_auth_mode(ssid_index, band=band)
         # El listado usa el estado de la última página cargada; se refresca primero.
         text = ""
         for attempt in range(3):
-            self._mac_auth_main()
+            self._mac_auth_main(band)
+            if int(ssid_index) != 0:
+                self._select_mac_auth_ssid(int(ssid_index), band)
             response = self._request(
                 "GET",
                 f"{self.MAC_AUTH_LIST_PATH}?flitermode={int(mode)}",
-                referer=self.MAC_AUTH_MAIN_PATH,
+                referer=self.mac_auth_main_path(band),
             )
             text = response.text
             if "</table>" in text.lower():
                 break
             LOGGER.warning(
-                "Lista de MACs incompleta (modo %s, intento %s/3, %s bytes).",
+                "Lista de MACs %s incompleta (modo %s, intento %s/3, %s bytes).",
+                self.mac_auth_band_label(band),
                 mode,
                 attempt + 1,
                 len(text),
@@ -862,8 +928,8 @@ class RouterClient:
                 time.sleep(0.5)
         else:
             raise RouterError(
-                f"No se pudo leer la lista de MACs para el modo {mode} "
-                f"(respuesta de {len(text)} bytes)."
+                f"No se pudo leer la lista de MACs para el modo {mode} en "
+                f"{self.mac_auth_band_label(band)} (respuesta de {len(text)} bytes)."
             )
 
         found: set[str] = set()
@@ -876,9 +942,13 @@ class RouterClient:
                 continue
         return sorted(found)
 
-    def set_mac_auth_mode(self, mode: int, ssid_index: int = 0) -> None:
+    def set_mac_auth_mode(
+        self, mode: int, ssid_index: int = 0, *, band: str = "5G"
+    ) -> None:
         if mode not in {0, 1, 2}:
             raise ValueError("El modo de MAC Authentication debe ser 0, 1 o 2.")
+        band = self.normalize_mac_auth_band(band)
+        path = self.mac_auth_main_path(band)
         data = [
             ("saveflag", "1"),
             ("wlFltMacMode", str(mode)),
@@ -888,24 +958,31 @@ class RouterClient:
         ]
         self._request(
             "POST",
-            self.MAC_AUTH_MAIN_PATH,
+            path,
             data=data,
-            referer=self.MAC_AUTH_MAIN_PATH,
+            referer=path,
         )
         for _ in range(5):
-            if self.get_mac_auth_mode(ssid_index) == mode:
+            if self.get_mac_auth_mode(ssid_index, band=band) == mode:
                 LOGGER.info(
-                    "MAC Authentication SSID %s en modo %s.", ssid_index, mode
+                    "MAC Authentication %s SSID %s en modo %s.",
+                    self.mac_auth_band_label(band),
+                    ssid_index,
+                    mode,
                 )
                 return
             time.sleep(0.5)
         raise RouterError(
             f"El router no confirmó el modo {mode} de MAC Authentication "
-            f"para SSID {ssid_index}."
+            f"para SSID {ssid_index} en {self.mac_auth_band_label(band)}."
         )
 
-    def _delete_mac_auth_entry(self, mac: str, ssid_index: int = 0) -> bool:
+    def _delete_mac_auth_entry(
+        self, mac: str, ssid_index: int = 0, *, band: str = "5G"
+    ) -> bool:
         normalized = normalize_mac(mac)
+        band = self.normalize_mac_auth_band(band)
+        path = self.mac_auth_main_path(band)
         data = [
             ("saveflag", "1"),
             ("delMAC", normalized),
@@ -915,22 +992,25 @@ class RouterClient:
         ]
         self._request(
             "POST",
-            self.MAC_AUTH_MAIN_PATH,
+            path,
             data=data,
-            referer=self.MAC_AUTH_MAIN_PATH,
+            referer=path,
         )
         for _ in range(5):
-            if normalized not in self.get_mac_auth_entries(1, ssid_index):
+            if normalized not in self.get_mac_auth_entries(
+                1, ssid_index, band=band
+            ):
                 return True
             time.sleep(0.5)
         return False
 
     def prepare_mac_auth_block(
-        self, mac: str, ssid_index: int = 0
+        self, mac: str, ssid_index: int = 0, *, band: str = "5G"
     ) -> dict[str, Any]:
         """Activa Deny y agrega la MAC. Devuelve el estado para revertir."""
         normalized = normalize_mac(mac)
-        previous_mode = self.get_mac_auth_mode(ssid_index)
+        band = self.normalize_mac_auth_band(band)
+        previous_mode = self.get_mac_auth_mode(ssid_index, band=band)
         if previous_mode == 2:
             raise RouterError(
                 "MAC Authentication está en modo Allow. La automatización no "
@@ -938,7 +1018,9 @@ class RouterClient:
                 "Cambia manualmente el modo a Disable o Deny."
             )
         if previous_mode == 0:
-            disabled_entries = self.get_mac_auth_entries(0, ssid_index)
+            disabled_entries = self.get_mac_auth_entries(
+                0, ssid_index, band=band
+            )
             if disabled_entries:
                 raise RouterError(
                     "MAC Authentication tiene MACs guardadas en la lista "
@@ -950,16 +1032,20 @@ class RouterClient:
         added = False
         try:
             if previous_mode == 0:
-                self.set_mac_auth_mode(1, ssid_index)
+                self.set_mac_auth_mode(1, ssid_index, band=band)
                 changed_mode = True
             elif previous_mode != 1:
                 raise RouterError(
                     f"Modo de MAC Authentication desconocido: {previous_mode}."
                 )
 
-            entries = self.get_mac_auth_entries(1, ssid_index)
+            entries = self.get_mac_auth_entries(1, ssid_index, band=band)
             if normalized in entries:
-                LOGGER.info("La MAC %s ya estaba en la lista Deny.", normalized)
+                LOGGER.info(
+                    "La MAC %s ya estaba en la lista Deny de %s.",
+                    normalized,
+                    self.mac_auth_band_label(band),
+                )
             else:
                 data = [
                     ("saveflag", "1"),
@@ -969,28 +1055,33 @@ class RouterClient:
                 ]
                 self._request(
                     "POST",
-                    self.MAC_AUTH_MAIN_PATH,
+                    self.mac_auth_main_path(band),
                     data=data,
-                    referer=f"{self.MAC_AUTH_ADD_PATH}?ssididx={ssid_index}",
+                    referer=f"{self.mac_auth_add_path(band)}?ssididx={ssid_index}",
                 )
                 added = True
                 for _ in range(6):
-                    if normalized in self.get_mac_auth_entries(1, ssid_index):
+                    if normalized in self.get_mac_auth_entries(
+                        1, ssid_index, band=band
+                    ):
                         break
                     time.sleep(0.5)
                 else:
                     raise RouterError(
-                        f"El router no confirmó la MAC {normalized} en la lista Deny."
+                        f"El router no confirmó la MAC {normalized} en la lista "
+                        f"Deny de {self.mac_auth_band_label(band)}."
                     )
             LOGGER.info(
-                "MAC Authentication bloqueando %s (modo previo %s).",
+                "MAC Authentication bloqueando %s en %s (modo previo %s).",
                 normalized,
+                self.mac_auth_band_label(band),
                 previous_mode,
             )
             return {
                 "mechanism": "mac_auth",
                 "mac": normalized,
                 "ssid_index": ssid_index,
+                "band": band,
                 "previous_mode": previous_mode,
                 "changed_mode": changed_mode,
                 "added": added,
@@ -999,59 +1090,114 @@ class RouterClient:
             # Intenta revertir lo que se alcanzó a cambiar.
             try:
                 if added:
-                    self._delete_mac_auth_entry(normalized, ssid_index)
+                    self._delete_mac_auth_entry(
+                        normalized, ssid_index, band=band
+                    )
                 if changed_mode:
-                    self.set_mac_auth_mode(previous_mode, ssid_index)
+                    self.set_mac_auth_mode(
+                        previous_mode, ssid_index, band=band
+                    )
             except Exception:
                 LOGGER.exception("No se pudo revertir MAC Authentication.")
             raise
 
-    def release_mac_auth_block(
-        self, mac: str, state: dict[str, Any] | None = None
-    ) -> bool:
-        """Quita la MAC de la lista Deny y restaura el modo previo si aplica."""
-        normalized = normalize_mac(mac)
+    def release_mac_auth_blocks(
+        self,
+        macs: Iterable[str],
+        state: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Quita varias MACs de una banda manteniendo Deny hasta terminar.
+
+        Si alguna eliminación no se confirma, deja el modo Deny activo para que
+        las MACs restantes sigan bloqueadas y el coordinador pueda reintentar.
+        """
         state = state or {}
         previous_mode = int(state.get("previous_mode", 0))
         changed_mode = bool(state.get("changed_mode", previous_mode == 0))
         ssid_index = int(state.get("ssid_index", 0))
+        band = self.normalize_mac_auth_band(str(state.get("band") or "5G"))
+        normalized = {normalize_mac(mac) for mac in macs if mac}
 
-        current_mode = self.get_mac_auth_mode(ssid_index)
+        current_mode = self.get_mac_auth_mode(ssid_index, band=band)
         if current_mode == 2:
             raise RouterError(
                 "MAC Authentication está en modo Allow; no se modificará "
                 "automáticamente para no invertir la política."
             )
 
+        entries = set(
+            self.get_mac_auth_entries(1, ssid_index, band=band)
+        )
+        targets = normalized & entries
+        if not targets:
+            return []
+
         temporarily_deny = False
         if current_mode != 1:
-            self.set_mac_auth_mode(1, ssid_index)
+            self.set_mac_auth_mode(1, ssid_index, band=band)
             temporarily_deny = True
 
-        entries = self.get_mac_auth_entries(1, ssid_index)
-        removed = False
-        if normalized in entries:
-            removed = self._delete_mac_auth_entry(normalized, ssid_index)
-            if not removed:
-                raise RouterError(
-                    f"No se pudo quitar {normalized} de la lista Deny."
+        removed: list[str] = []
+        failed: list[str] = []
+        for mac in sorted(targets):
+            try:
+                if self._delete_mac_auth_entry(mac, ssid_index, band=band):
+                    removed.append(mac)
+                else:
+                    failed.append(mac)
+            except RouterError as exc:
+                LOGGER.warning(
+                    "No se pudo quitar %s de %s: %s",
+                    mac,
+                    self.mac_auth_band_label(band),
+                    exc,
                 )
+                failed.append(mac)
+
+        if failed:
+            # No se restaura el modo: las MACs que quedaron deben seguir
+            # bloqueadas hasta que el siguiente intento las confirme fuera.
+            raise RouterError(
+                f"No se pudieron quitar de {self.mac_auth_band_label(band)}: "
+                + ", ".join(sorted(failed))
+            )
 
         if changed_mode:
-            self.set_mac_auth_mode(previous_mode, ssid_index)
+            self.set_mac_auth_mode(previous_mode, ssid_index, band=band)
         elif temporarily_deny:
-            self.set_mac_auth_mode(current_mode, ssid_index)
+            self.set_mac_auth_mode(current_mode, ssid_index, band=band)
 
-        LOGGER.info("MAC Authentication liberó %s.", normalized)
+        for mac in removed:
+            LOGGER.info(
+                "MAC Authentication liberó %s de %s.",
+                mac,
+                self.mac_auth_band_label(band),
+            )
         return removed
 
-    def get_mac_auth_snapshot(self, ssid_index: int = 0) -> dict[str, Any]:
-        mode = self.get_mac_auth_mode(ssid_index)
+    def release_mac_auth_block(
+        self, mac: str, state: dict[str, Any] | None = None
+    ) -> bool:
+        """Quita la MAC de la lista Deny y restaura el modo previo si aplica."""
+        normalized = normalize_mac(mac)
+        return normalized in self.release_mac_auth_blocks([normalized], state)
+
+    def get_mac_auth_snapshot(
+        self, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict[str, Any]:
+        band = self.normalize_mac_auth_band(band)
+        mode = self.get_mac_auth_mode(ssid_index, band=band)
         return {
             "ssid_index": ssid_index,
+            "band": band,
+            "band_label": self.mac_auth_band_label(band),
             "mode": mode,
-            "deny_entries": self.get_mac_auth_entries(1, ssid_index),
-            "allow_entries": self.get_mac_auth_entries(2, ssid_index),
+            "deny_entries": self.get_mac_auth_entries(
+                1, ssid_index, band=band
+            ),
+            "allow_entries": self.get_mac_auth_entries(
+                2, ssid_index, band=band
+            ),
         }
 
     def close(self) -> None:

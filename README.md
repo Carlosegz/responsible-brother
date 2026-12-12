@@ -129,8 +129,9 @@ Cada `check_interval_minutes` (3 por defecto):
 2. Si el **dispositivo objetivo** y todos los **monitoreados** están conectados:
    - Si el objetivo no tiene un bloqueo activo, no hay una excepción para hoy y
      no hay un bloqueo reciente en cooldown, activa **MAC Authentication en modo
-     Deny** y agrega su MAC a la lista Deny.
-   - Guarda el modo previo de MAC Authentication para poder restaurarlo.
+     Deny** y agrega su MAC a las listas Deny de 2.4 GHz y 5 GHz.
+   - Guarda el modo previo de MAC Authentication de cada banda para poder
+     restaurarlo.
    - Registra el bloqueo y su hora de fin.
 3. Si algún bloqueo cumple su hora de fin:
    - Se recalcula la lista Deny (otras MACs pueden seguir bloqueadas por sus
@@ -147,15 +148,23 @@ objetivo, y una supresión de otro dispositivo tampoco lo pausa.
   depende de la regla automática del proyector.
 - **Desbloquear dispositivos**: quita los bloqueos seleccionados y pausa la
   automatización **solo para esos dispositivos** por minutos o hasta medianoche.
-  Las reglas parentales activas siguen aplicándose.
+  El dashboard muestra una barra de progreso mientras se consultan, liberan y
+  verifican las dos bandas. Si el router no confirma la ausencia de la MAC en
+  2.4 GHz y 5 GHz, se reintenta dos veces más (tres intentos en total); si sigue
+  apareciendo, se registra un evento **Error de desbloqueo**, el bloqueo no se
+  cierra y no se crea la supresión. Las reglas parentales activas siguen
+  aplicándose.
 - **Acotar**: cambia el fin de un bloqueo activo a menos minutos, resto del día o
   una fecha/hora exacta.
 - **Programar desbloqueo**: disponible con un bloqueo activo; cambia su fin a la
   fecha/hora elegida.
 - **Terminar ahora**: quita ese bloqueo y aplica el cooldown normal.
 
-La configuración de MAC Authentication es compartida entre 2.4 GHz y 5 GHz: al
-aplicar Deny y agregar las MACs, el bloqueo cubre ambas bandas.
+El portal del router tiene dos páginas independientes de **MAC Authentication**:
+una para 2.4 GHz (`wlan_MACAuthentication.cgi`) y otra para 5 GHz
+(`wlan5_MACAuthentication.cgi`). La app aplica el bloqueo en ambas y, al
+desbloquear, verifica que la MAC haya desaparecido de las dos listas. No asumas
+que una sola lista cubre las dos bandas.
 
 > Si el modo de MAC Authentication está en **Allow**, la app rechaza la operación
 > para no invertir la política de acceso. Cambia ese modo a Disable o Deny
@@ -372,13 +381,14 @@ Cubren:
   Authentication;
 - modo Allow rechazado, fallos del router, dry-run y endpoints web.
 
-Actualmente son **64/64 pruebas OK**.
+Actualmente son **83/83 pruebas OK**.
 
 Pruebas reales realizadas:
 
 - Bloqueo del teléfono de prueba con MAC Authentication (Deny + MAC): ping
   inalcanzable mientras duró la regla.
-- Desbloqueo del teléfono: MAC eliminada y modo restaurado a Deshabilitado.
+- Desbloqueo del teléfono: MAC eliminada de las listas Deny de 2.4 GHz y
+  5 GHz, ausencia verificada y modos restaurados a Deshabilitado.
 - Bloqueo manual real del proyector por 10 minutos desde el script y desde la
   API web: Deny activo con la MAC correcta.
 - Desbloqueo real desde la API tras reemplazar la sesión del router: el cliente

@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from app.db import Database
-from app.mac_auth import MacAuthCoordinator
+from app.mac_auth import MacAuthCoordinator, MacAuthVerificationError
 from app.router import RouterError
 from app.utils import normalize_mac
 
@@ -17,28 +17,39 @@ class FakeRouter:
         self.fail_add = False
         self.fail_remove = False
 
-    def get_mac_auth_snapshot(self, ssid_index: int = 0) -> dict:
+    def get_mac_auth_snapshot(
+        self, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
         return {
             "ssid_index": ssid_index,
+            "band": band,
             "mode": self.mode,
             "deny_entries": sorted(self.entries),
             "allow_entries": [],
         }
 
     def get_mac_auth_entries(
-        self, mode: int | None = None, ssid_index: int = 0
+        self,
+        mode: int | None = None,
+        ssid_index: int = 0,
+        *,
+        band: str = "5G",
     ) -> list[str]:
         effective = self.mode if mode is None else int(mode)
         if effective in {0, 1}:
             return sorted(self.entries)
         return []
 
-    def set_mac_auth_mode(self, mode: int, ssid_index: int = 0) -> None:
+    def set_mac_auth_mode(
+        self, mode: int, ssid_index: int = 0, *, band: str = "5G"
+    ) -> None:
         if mode not in {0, 1, 2}:
             raise ValueError("modo inválido")
         self.mode = mode
 
-    def prepare_mac_auth_block(self, mac: str, ssid_index: int = 0) -> dict:
+    def prepare_mac_auth_block(
+        self, mac: str, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
         if self.fail_add:
             raise RouterError("no se pudo agregar")
         if self.mode == 2:
@@ -54,6 +65,7 @@ class FakeRouter:
             "mechanism": "mac_auth",
             "mac": normalized,
             "ssid_index": ssid_index,
+            "band": band,
             "previous_mode": previous,
             "changed_mode": changed,
             "added": added,
@@ -68,6 +80,99 @@ class FakeRouter:
         self.entries.discard(normalized)
         if state.get("changed_mode", int(state.get("previous_mode", 0)) == 0):
             self.mode = int(state.get("previous_mode", 0))
+        return removed
+
+    def release_mac_auth_blocks(
+        self, macs: list[str], state: dict | None = None
+    ) -> list[str]:
+        removed: list[str] = []
+        for mac in macs:
+            if self.release_mac_auth_block(mac, state):
+                removed.append(normalize_mac(mac))
+        return removed
+
+
+class PerBandFakeRouter:
+    """Router falso con listas Deny independientes para 2.4 GHz y 5 GHz."""
+
+    def __init__(self):
+        self.modes = {"2.4G": 0, "5G": 0}
+        self.entries = {"2.4G": set(), "5G": set()}
+        self.remove_attempts = {"2.4G": 0, "5G": 0}
+        self.fail_remove_until = {"2.4G": 0, "5G": 0}
+
+    def get_mac_auth_snapshot(
+        self, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
+        return {
+            "ssid_index": ssid_index,
+            "band": band,
+            "mode": self.modes[band],
+            "deny_entries": sorted(self.entries[band]),
+            "allow_entries": [],
+        }
+
+    def get_mac_auth_entries(
+        self,
+        mode: int | None = None,
+        ssid_index: int = 0,
+        *,
+        band: str = "5G",
+    ) -> list[str]:
+        effective = self.modes[band] if mode is None else int(mode)
+        if effective in {0, 1}:
+            return sorted(self.entries[band])
+        return []
+
+    def set_mac_auth_mode(
+        self, mode: int, ssid_index: int = 0, *, band: str = "5G"
+    ) -> None:
+        self.modes[band] = mode
+
+    def prepare_mac_auth_block(
+        self, mac: str, ssid_index: int = 0, *, band: str = "5G"
+    ) -> dict:
+        normalized = normalize_mac(mac)
+        previous = self.modes[band]
+        if previous == 2:
+            raise RouterError("modo Allow")
+        changed = previous == 0
+        if changed:
+            self.modes[band] = 1
+        added = normalized not in self.entries[band]
+        self.entries[band].add(normalized)
+        return {
+            "mechanism": "mac_auth",
+            "mac": normalized,
+            "ssid_index": ssid_index,
+            "band": band,
+            "previous_mode": previous,
+            "changed_mode": changed,
+            "added": added,
+        }
+
+    def release_mac_auth_block(
+        self, mac: str, state: dict | None = None
+    ) -> bool:
+        return normalize_mac(mac) in self.release_mac_auth_blocks([mac], state)
+
+    def release_mac_auth_blocks(
+        self, macs: list[str], state: dict | None = None
+    ) -> list[str]:
+        state = state or {}
+        band = state.get("band", "5G")
+        self.remove_attempts[band] += 1
+        if self.fail_remove_until[band] > 0:
+            self.fail_remove_until[band] -= 1
+            return []
+        removed: list[str] = []
+        for mac in macs:
+            normalized = normalize_mac(mac)
+            if normalized in self.entries[band]:
+                self.entries[band].discard(normalized)
+                removed.append(normalized)
+        if state.get("changed_mode"):
+            self.modes[band] = int(state.get("previous_mode", 0))
         return removed
 
 
@@ -122,6 +227,88 @@ class MacAuthCoordinatorTests(unittest.TestCase):
         self.coordinator.reconcile(["AA:BB:CC:DD:EE:01"])
         self.assertEqual(self.router.mode, 1)
         self.assertEqual(self.router.entries, {"AA:BB:CC:DD:EE:01"})
+
+
+class MultiBandMacAuthCoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Database(":memory:")
+        self.db.init_schema()
+        self.router = PerBandFakeRouter()
+        self.coordinator = MacAuthCoordinator(self.router, self.db)
+        self.mac = "AA:BB:CC:DD:EE:01"
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_block_and_unblock_apply_to_both_bands(self):
+        self.coordinator.reconcile([self.mac], reason="bloqueo")
+        self.assertEqual(self.router.entries["2.4G"], {self.mac})
+        self.assertEqual(self.router.entries["5G"], {self.mac})
+        self.assertEqual(self.router.modes, {"2.4G": 1, "5G": 1})
+
+        result = self.coordinator.reconcile([], reason="desbloqueo")
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.router.entries, {"2.4G": set(), "5G": set()})
+        self.assertEqual(self.router.modes, {"2.4G": 0, "5G": 0})
+        self.assertEqual(self.coordinator.managed_macs(), set())
+
+    def test_unblock_retries_until_router_confirms_absence(self):
+        self.coordinator.reconcile([self.mac], reason="bloqueo")
+        self.router.fail_remove_until["5G"] = 2
+        events: list[dict] = []
+
+        result = self.coordinator.reconcile(
+            [],
+            reason="desbloqueo",
+            progress=events.append,
+        )
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.router.entries["5G"], set())
+        self.assertEqual(self.router.remove_attempts["5G"], 3)
+        self.assertEqual(self.router.remove_attempts["2.4G"], 1)
+        retries = [
+            event for event in events if event.get("phase") == "reintentando"
+        ]
+        self.assertTrue(retries)
+        percentages = [event["percent"] for event in events]
+        self.assertEqual(percentages, sorted(percentages))
+
+    def test_unblock_reports_error_after_three_failed_attempts(self):
+        self.coordinator.reconcile([self.mac], reason="bloqueo")
+        self.router.fail_remove_until["5G"] = 99
+        events: list[dict] = []
+
+        with self.assertRaises(MacAuthVerificationError) as caught:
+            self.coordinator.reconcile(
+                [],
+                reason="desbloqueo",
+                progress=events.append,
+            )
+
+        self.assertEqual(caught.exception.operation, "unblock")
+        self.assertEqual(caught.exception.band, "5G")
+        self.assertEqual(caught.exception.remaining, (self.mac,))
+        self.assertEqual(self.router.remove_attempts["5G"], 3)
+        self.assertIn(self.mac, self.router.entries["5G"])
+        self.assertIn(self.mac, self.coordinator.managed_macs())
+        self.assertEqual(self.router.entries["2.4G"], set())
+
+    def test_legacy_flat_state_is_cleared_from_both_bands(self):
+        self.db.set_state(
+            "mac_auth_managed_macs", f'["{self.mac}"]'
+        )
+        self.db.set_state("mac_auth_previous_mode", "0")
+        self.db.set_state("mac_auth_changed_mode", "1")
+        self.router.entries["2.4G"].add(self.mac)
+        self.router.entries["5G"].add(self.mac)
+        self.router.modes = {"2.4G": 1, "5G": 1}
+
+        self.coordinator.reconcile([], reason="desbloqueo legado")
+
+        self.assertEqual(self.router.entries, {"2.4G": set(), "5G": set()})
+        self.assertEqual(self.router.modes, {"2.4G": 0, "5G": 0})
+        self.assertEqual(self.coordinator.managed_macs(), set())
 
 
 if __name__ == "__main__":
